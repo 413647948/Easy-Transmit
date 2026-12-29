@@ -4,8 +4,9 @@ Rust 负责 TCP、TLS 1.3 双向认证和文件传输；Swift 与 Kotlin 只传�
 
 1. 在后台调用 `localCertificate(identityDir)`。首次使用传入尚未创建的身份目录，后续调用复用已有身份。返回 Base64 公开证书，不含私钥。
 2. 用 `peerFingerprint(certificate)` 检查配对码、计算指纹。核对双方完整指纹之后才保存可信证书。`certificateFingerprint(der)` 只对原始字节求摘要，不验证证书。
-3. 构造 `TransferSession(identityDir, peerCertificate, inbox, address, listen)`。连接和文件 I/O 在独立运行时执行；地址是 `IP:端口`。每个会话只服务一台设备，关闭后重新创建。
-4. 定期调用非阻塞的 `nextEvent()`，取到空值时暂停。收到 `connected` 后才能 `sendText` 或 `sendFile`。`cancelFile()` 取消本机当前发送；`disconnect()` 结束会话。Android 端释放时还应调用 `close()`。
+3. 扫码配对使用独立接口，不会建立传输会话。Mac 构造 `PairingHost(identityDir, address)`，通常监听 `0.0.0.0:0`。收到 `listening` 后调用 `invitation(host, transferPort)` 生成一次性二维码字符串。手机先用 `parseInvitation` 检查局域网地址和证书，核对指纹后再构造 `PairingClient(identityDir, invitation)`。Host 收到 `request`（手机证书）后由用户决定，再调用 `respond(allow)`。双方只有在 `paired` 之后才保存对方证书。邀请 120 秒后失效，拒绝、取消或超时都不会授权传输。
+4. 构造 `TransferSession(identityDir, peerCertificate, inbox, address, listen)`。连接和文件 I/O 在独立运行时执行；地址是 `IP:端口`。每个会话只服务一台设备，关闭后重新创建。
+5. 定期调用非阻塞的 `nextEvent()`，取到空值时暂停。收到 `connected` 后才能 `sendText` 或 `sendFile`。`cancelFile()` 取消本机当前发送；`disconnect()` 结束会话。Android 端释放时还应调用 `close()`。配对对象同样用 `nextEvent()` / `cancel()`，事件为 `listening`、`request`、`paired`、`error`、`closed`。
 
 `TransferEvent.kind` 是事件名，`value` 携带对应内容：
 
@@ -14,6 +15,7 @@ Rust 负责 TCP、TLS 1.3 双向认证和文件传输；Swift 与 Kotlin 只传�
 - `sending`、`receiving`：使用 `transferred` / `total` 字节数显示进度；仅发送时有本机路径。
 - `sent`、`rejected`、`cancelled`：源路径，分别代表对端已校验保存、同名拒收、本机取消。`peer_cancelled` 表示对方取消。
 - `received`：已验证并保存的本机路径。`error` 是错误说明，`closed` 是最后一个事件。
+- 配对对象另用 `listening`（配对监听地址）、`request`（待核对的对方证书）和 `paired`（已确认的对方证书）。
 
 发送命令按顺序处理，最多积压 16 条，同一方向同时只接受一个文件。需要持续消费事件：队列积压到 128 条后，桥接层会终止会话以限制内存占用。
 
@@ -34,4 +36,4 @@ JNA_JAR=/absolute/path/to/jna-5.19.1.jar ./scripts/test-bindings.sh
 - macOS：将 `easy_transmit_ffi.swift` 加入 Swift 工程，使用 `easy_transmit_ffiFFI.modulemap` 导入同目录的 C 头文件，并链接对应架构的 Rust 库（`.a` 或 `.dylib`）。
 - Android：将 `uniffi/easy_transmit_ffi/easy_transmit_ffi.kt` 加入 Kotlin 工程，引入 JNA，并用 NDK 和对应的 Rust target 为各 ABI 构建 `libeasy_transmit_ffi.so`。
 
-`test-bindings.sh` 先在 JVM 内验证两个会话，再由 Swift 进程启动独立的 Kotlin 客户端，互发中文文本并逐字节核对返回的文件。它不测试原生 UI、系统文件选择器或真实局域网权限。目标库构建无需启用 `bindgen`。
+`test-bindings.sh` 先在 JVM 内验证两个会话，再由 Swift 进程启动独立的 Kotlin 客户端：先完成扫码配对，再互发中文文本并逐字节核对返回的文件。邀请通过标准输入传递，不放进命令行。它不测试原生 UI、系统文件选择器、扫码相机或真实局域网权限。目标库构建无需启用 `bindgen`。
