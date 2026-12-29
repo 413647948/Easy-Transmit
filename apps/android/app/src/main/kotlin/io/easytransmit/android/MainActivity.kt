@@ -3,6 +3,7 @@ package io.easytransmit.android
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -43,6 +44,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        model.offerShare(intent)
+        consumeShare()
         enableEdgeToEdge()
         setContent {
             val colors = if (isSystemInDarkTheme()) {
@@ -53,6 +56,20 @@ class MainActivity : ComponentActivity() {
                     onPrimaryContainer = Color(0xff00483f), background = Color(0xfff5f8f7))
             }
             MaterialTheme(colorScheme = colors) { App(model) }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        model.offerShare(intent)
+        consumeShare()
+    }
+
+    // Drop the share extras so rotation or process recreation does not send the same items again.
+    private fun consumeShare() {
+        if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE) {
+            setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN))
         }
     }
 }

@@ -2,7 +2,9 @@ package io.easytransmit.android
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -76,6 +78,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     private var copyJob: Job? = null
     private var fileResult: CompletableDeferred<String>? = null
+    private val outbound = ArrayDeque<Uri>()
+    private var sharedText: String? = null
     val inbox = mutableStateListOf<String>()
     var exporting by mutableStateOf(false)
         private set
@@ -97,6 +101,12 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                     address = saved.substringAfter('\n', "")
                     validateCode(saved.substringBefore('\n'))
                     trusted = peerPrint.isNotEmpty()
+                    if (trusted) {
+                        messages.clear()
+                        messages.addAll(withContext(Dispatchers.IO) {
+                            History.load(files.history, peerPrint)
+                        })
+                    }
                 }
             } catch (e: Exception) {
                 report(e, "初始化失败，请检查可用空间后重启应用")
@@ -104,6 +114,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 notice = "无法加载传输组件，请检查安装包与设备架构"
             } finally {
                 busy = false
+                flushShare()
             }
         }
     }
@@ -204,6 +215,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 val compact = code?.filterNot { it.isWhitespace() }
                 val record = compact?.let { "$it\n$target" }
                 val key = localCode
+                val previous = peerPrint
                 check(withContext(Dispatchers.IO) {
                     preferences.edit().clear().putString(key, record).commit()
                 })
@@ -212,8 +224,16 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 address = target
                 trusted = compact != null
                 if (!trusted) {
+                    withContext(Dispatchers.IO) { History.remove(files.history, previous) }
                     messages.clear()
                     draft = ""
+                    outbound.clear()
+                    sharedText = null
+                } else {
+                    messages.clear()
+                    messages.addAll(withContext(Dispatchers.IO) {
+                        History.load(files.history, fingerprint)
+                    })
                 }
                 notice = null
             } catch (e: Exception) {
@@ -286,6 +306,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             "connected" -> {
                 connected = true
                 preferences.edit().putString(localCode, "$peerCode\n$address").apply()
+                flushShare()
             }
             "text", "sent_text" -> append(Message(event.value, event.kind == "sent_text"))
             "sending" -> outgoing = Progress(
@@ -309,7 +330,63 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     private fun append(message: Message) {
         messages.add(0, message)
-        if (messages.size > 100) messages.removeAt(messages.lastIndex)
+        if (messages.size > History.limit) messages.removeAt(messages.lastIndex)
+        if (trusted && peerPrint.isNotEmpty()) {
+            val snapshot = messages.toList()
+            val peer = peerPrint
+            viewModelScope.launch(Dispatchers.IO) { History.save(files.history, peer, snapshot) }
+        }
+    }
+
+    fun offerShare(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val uris = shareUris(intent)
+        if (text.isEmpty() && uris.isEmpty()) {
+            notice = "没有可发送的分享内容"
+            return
+        }
+        if (text.isNotEmpty()) sharedText = text.take(256 * 1024)
+        if (!connected) {
+            notice = if (trusted) "已收下分享，连接 Mac 后发送" else "已收下分享，配对并连接 Mac 后发送"
+        }
+        // Copy now. A share grant may expire before the user finishes pairing or connecting.
+        viewModelScope.launch {
+            try {
+                val copies = withContext(Dispatchers.IO) {
+                    uris.take(20).map { uri ->
+                        val directory = files.newStage()
+                        files.stage(uri, directory)
+                    }
+                }
+                copies.forEach { outbound.addLast(Uri.fromFile(it)) }
+            } catch (e: Exception) {
+                report(e, "无法读取分享的文件")
+            }
+            flushShare()
+        }
+    }
+
+    private fun flushShare() {
+        if (!connected || closing || busy) return
+        sharedText?.let { text ->
+            val handle = session ?: return@let
+            try {
+                handle.sendText(text)
+                sharedText = null
+            } catch (e: Exception) {
+                report(e, "分享文字发送失败")
+            }
+        }
+        pumpFiles()
+    }
+
+    private fun pumpFiles() {
+        if (!connected || closing || outgoing != null || copyJob?.isActive == true) return
+        val uri = outbound.removeFirstOrNull() ?: return
+        sendUri(uri)
     }
 
     fun sendText() {
@@ -331,16 +408,24 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         // The picker may outlive a disconnect, a new pairing or even this process.
         val handle = filePickerSession ?: return
         filePickerSession = null
-        if (uri == null || handle !== session || !connected || closing || outgoing != null) return
+        if (uri == null || handle !== session || !connected || closing) return
+        outbound.addLast(uri)
+        pumpFiles()
+    }
+
+    private fun sendUri(uri: Uri) {
+        val handle = session ?: return
         outgoing = Progress("正在准备文件")
         copyJob = viewModelScope.launch {
             var stage: File? = null
+            var cancelled = false
             try {
-                val file = withContext(Dispatchers.IO) {
+                val file = files.staged(uri) ?: withContext(Dispatchers.IO) {
                     val directory = files.newStage()
                     stage = directory
                     files.stage(uri, directory)
                 }
+                if (stage == null) stage = file.parentFile
                 val result = CompletableDeferred<String>()
                 fileResult = result
                 handle.sendFile(file.path)
@@ -348,7 +433,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 when (result.await()) {
                     "sent" -> append(Message("已发送 · ${file.name}", true))
                     "rejected" -> notice = "Mac 已有同名文件，未覆盖"
-                    "cancelled" -> notice = "已取消发送"
+                    "cancelled" -> {
+                        cancelled = true
+                        notice = "已取消发送"
+                    }
                 }
             } catch (e: Exception) {
                 report(e, "文件发送失败，请检查读取权限和剩余空间")
@@ -356,11 +444,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 fileResult = null
                 withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
                 outgoing = null
+                if (cancelled) outbound.clear() else pumpFiles()
             }
         }
     }
 
     fun cancelFile() {
+        outbound.clear()
         if (fileResult == null) copyJob?.cancel() else session?.cancelFile()
     }
 
@@ -390,4 +480,21 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         detail.substringBefore(": ").takeIf { text ->
             text.length in 1..100 && text.none { it in "/\\" || it.isISOControl() }
         } ?: fallback
+}
+
+@Suppress("DEPRECATION")
+private fun shareUris(intent: Intent): List<Uri> {
+    val extras = if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+        if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+    } else {
+        listOfNotNull(
+            if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            else intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        )
+    }
+    val clipped = intent.clipData?.let { clip ->
+        (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+    }.orEmpty()
+    return (extras.orEmpty() + clipped).distinct().filter { it.scheme == "content" }
 }

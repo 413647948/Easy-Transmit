@@ -26,6 +26,7 @@ internal fun safeName(name: String?): String {
 internal class TransferFiles(context: Context) {
     val identity = File(context.noBackupFilesDir, "identity")
     val inbox = File(context.filesDir, "inbox")
+    val history = File(context.filesDir, "history")
     private val staging = File(context.cacheDir, "outgoing")
     private val resolver = context.contentResolver
 
@@ -62,6 +63,13 @@ internal class TransferFiles(context: Context) {
     fun newStage(): File {
         check(staging.isDirectory || staging.mkdirs())
         return Files.createTempDirectory(staging.toPath(), "send-").toFile()
+    }
+
+    fun staged(uri: Uri): File? {
+        if (uri.scheme != ContentResolver.SCHEME_FILE) return null
+        val file = File(uri.path ?: return null).canonicalFile
+        val root = staging.canonicalFile
+        return file.takeIf { it.isFile && it.path.startsWith(root.path + File.separator) }
     }
 
     suspend fun stage(uri: Uri, directory: File): File {
