@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use easy_transmit_core::{Event, Identity, Session};
+use easy_transmit_core::{CancellationToken, Event, Identity, Outcome, Session};
 use tempfile::tempdir;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -44,8 +44,12 @@ async fn paired_peers_exchange_text() {
     a_tx.close().await.unwrap();
     b_tx.close().await.unwrap();
     let mut events = Vec::new();
-    a_rx.run(|event| events.push(event)).await.unwrap();
-    b_rx.run(|event| events.push(event)).await.unwrap();
+    a_rx.run(dir.path(), |event| events.push(event))
+        .await
+        .unwrap();
+    b_rx.run(dir.path(), |event| events.push(event))
+        .await
+        .unwrap();
     assert_eq!(
         events,
         [
@@ -53,4 +57,94 @@ async fn paired_peers_exchange_text() {
             Event::Text("你好，Android".into())
         ]
     );
+}
+
+#[tokio::test]
+async fn concurrent_bidirectional_transfers_and_cancellation() {
+    let dir = tempdir().unwrap();
+    let (a, b) = sessions(dir.path(), false, false).await;
+    let (mut a_tx, a_rx) = a.unwrap().split();
+    let (mut b_tx, b_rx) = b.unwrap().split();
+    let a_in = dir.path().join("a-in");
+    let b_in = dir.path().join("b-in");
+    let photo = dir.path().join("照片 1.png");
+    let empty = dir.path().join("empty");
+    let data: Vec<u8> = (0..1_234_567).map(|i| i as u8).collect();
+    fs::write(&photo, &data).unwrap();
+    fs::write(&empty, []).unwrap();
+    let cancel = CancellationToken::new();
+    let active = CancellationToken::new();
+    let mut events = vec![];
+    let exchange = async {
+        let result = a_tx.file(&photo, &cancel, |_| cancel.cancel()).await?;
+        assert_eq!(result, Outcome::Cancelled);
+        a_tx.text("still connected").await?;
+        let (first, second) = tokio::try_join!(
+            a_tx.file(&photo, &active, |_| {}),
+            b_tx.file(&empty, &active, |_| {}),
+        )?;
+        assert_eq!((first, second), (Outcome::Saved, Outcome::Saved));
+        fs::write(&photo, b"new contents")?;
+        assert_eq!(
+            a_tx.file(&photo, &active, |_| {}).await?,
+            Outcome::AlreadyExists
+        );
+        a_tx.close().await?;
+        b_tx.close().await
+    };
+    tokio::try_join!(
+        exchange,
+        a_rx.run(&a_in, |_| {}),
+        b_rx.run(&b_in, |e| events.push(e))
+    )
+    .unwrap();
+    assert!(events.contains(&Event::Cancelled));
+    assert!(events.contains(&Event::Text("still connected".into())));
+    assert_eq!(fs::read(b_in.join("照片 1.png")).unwrap(), data);
+    assert_eq!(fs::metadata(a_in.join("empty")).unwrap().len(), 0);
+    assert_eq!(b_in.read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires at least 10 GiB free disk space; run with --release --ignored"]
+async fn ten_gib_over_tls() {
+    use std::io::{Seek, SeekFrom, Write};
+    const SIZE: u64 = 10 * 1024 * 1024 * 1024;
+    let dir = tempdir().unwrap();
+    let (a, b) = sessions(dir.path(), false, false).await;
+    let (mut tx, a_rx) = a.unwrap().split();
+    let (b_tx, b_rx) = b.unwrap().split();
+    let source = dir.path().join("large.bin");
+    let inbox = dir.path().join("inbox");
+    let mut file = fs::File::create(&source).unwrap();
+    for offset in [0, (1 << 32) - 2, SIZE - 4] {
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&offset.to_be_bytes()[4..]).unwrap();
+    }
+    drop(file);
+    let transfer = async {
+        let mut sent = 0;
+        let result = tx
+            .file(&source, &CancellationToken::new(), |p| sent = p.transferred)
+            .await?;
+        assert_eq!(sent, SIZE);
+        assert_eq!(result, Outcome::Saved);
+        tx.close().await?;
+        b_tx.close().await
+    };
+    tokio::try_join!(
+        transfer,
+        a_rx.run(dir.path(), |_| {}),
+        b_rx.run(&inbox, |_| {})
+    )
+    .unwrap();
+    let digest = |path| {
+        blake3::Hasher::new()
+            .update_reader(fs::File::open(path).unwrap())
+            .unwrap()
+            .finalize()
+    };
+    let received = inbox.join("large.bin");
+    assert_eq!(fs::metadata(&received).unwrap().len(), SIZE);
+    assert_eq!(digest(source), digest(received));
 }

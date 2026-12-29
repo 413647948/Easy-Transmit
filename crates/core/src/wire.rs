@@ -3,6 +3,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const TEXT: u8 = 1;
 pub const CLOSE: u8 = 2;
+pub const OFFER: u8 = 3;
+pub const READY: u8 = 4;
+pub const REJECT: u8 = 5;
+pub const CHUNK: u8 = 6;
+pub const FINISH: u8 = 7;
+pub const SAVED: u8 = 8;
+pub const CANCEL: u8 = 9;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 
 // Fixed header: one-byte opcode, then a big-endian length excluding the header.

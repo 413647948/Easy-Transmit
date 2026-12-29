@@ -424,6 +424,7 @@ dependencies = [
  "anyhow",
  "clap",
  "easy-transmit-core",
+ "tempfile",
  "tokio",
 ]
 

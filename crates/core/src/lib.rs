@@ -1,9 +1,11 @@
 //! Easy-Transmit's paired, point-to-point transport.
 
+mod file;
 mod pairing;
 mod session;
 mod wire;
 
+pub use file::{Outcome, Progress};
 pub use pairing::{Identity, Session};
 pub use session::{Event, Receiver, Sender};
 pub use tokio_util::sync::CancellationToken;
