@@ -1,18 +1,32 @@
-# Easy-Transmit M0：UniFFI 验证
+# Easy-Transmit 原生会话接口
 
-本包只转发 `easy-transmit-core` 的两个接口，不暴露配对或传输会话：
+Rust 负责 TCP、TLS 1.3 双向认证和文件传输；Swift 与 Kotlin 只传命令、文件路径和事件。文件内容不经过 UI 线程或 UniFFI。
 
-- `protocolVersion()`：返回协议版本（Swift `UInt32`，Kotlin `UInt`）。
-- `certificateFingerprint`：接收证书的原始 DER 字节（Swift `Data`，Kotlin `ByteArray`），返回指纹字符串。它不解析或验证证书。
+1. 在后台调用 `localCertificate(identityDir)`。首次使用传入尚未创建的身份目录，后续调用复用已有身份。返回 Base64 公开证书，不含私钥。
+2. 用 `peerFingerprint(certificate)` 检查配对码、计算指纹。核对双方完整指纹之后才保存可信证书。`certificateFingerprint(der)` 只对原始字节求摘要，不验证证书。
+3. 构造 `TransferSession(identityDir, peerCertificate, inbox, address, listen)`。连接和文件 I/O 在独立运行时执行；地址是 `IP:端口`。每个会话只服务一台设备，关闭后重新创建。
+4. 定期调用非阻塞的 `nextEvent()`，取到空值时暂停。收到 `connected` 后才能 `sendText` 或 `sendFile`。`cancelFile()` 取消本机当前发送；`disconnect()` 结束会话。Android 端释放时还应调用 `close()`。
 
-在仓库根目录执行（Linux 主机，macOS 将 `.so` 换成 `.dylib`）：
+`TransferEvent.kind` 是事件名，`value` 携带对应内容：
+
+- `listening`、`connected`：监听地址、远端地址。
+- `text`、`sent_text`：收到的文本、已写入连接的本机文本。
+- `sending`、`receiving`：使用 `transferred` / `total` 字节数显示进度；仅发送时有本机路径。
+- `sent`、`rejected`、`cancelled`：源路径，分别代表对端已校验保存、同名拒收、本机取消。`peer_cancelled` 表示对方取消。
+- `received`：已验证并保存的本机路径。`error` 是错误说明，`closed` 是最后一个事件。
+
+发送命令按顺序处理，最多积压 16 条，同一方向同时只接受一个文件。需要持续消费事件：队列积压到 128 条后，桥接层会终止会话以限制内存占用。
+
+## 生成和验证
+
+在仓库根目录执行，主机可以是 Linux 或 macOS：
 
 ```sh
-cargo +stable test --locked -p easy-transmit-ffi
-cargo +stable build --locked -p easy-transmit-ffi --lib
-cargo +stable run --locked -p easy-transmit-ffi --features bindgen --bin uniffi-bindgen -- \
-  generate target/debug/libeasy_transmit_ffi.so \
-  --language swift --language kotlin --out-dir target/bindings --metadata-no-deps --no-format
+cargo test --locked -p easy-transmit-ffi
+./scripts/generate-bindings.sh
+
+# 另需 swiftc、kotlinc、JDK 和 JVM 版 JNA（不是 Android AAR）
+JNA_JAR=/absolute/path/to/jna-5.19.1.jar ./scripts/test-bindings.sh
 ```
 
 只有启用 `bindgen` 时才编译生成器。产物位于 `target/bindings/`，不提交到仓库。修改接口后需重新构建主机库并生成绑定。
@@ -20,4 +34,4 @@ cargo +stable run --locked -p easy-transmit-ffi --features bindgen --bin uniffi-
 - macOS：将 `easy_transmit_ffi.swift` 加入 Swift 工程，使用 `easy_transmit_ffiFFI.modulemap` 导入同目录的 C 头文件，并链接对应架构的 Rust 库（`.a` 或 `.dylib`）。
 - Android：将 `uniffi/easy_transmit_ffi/easy_transmit_ffi.kt` 加入 Kotlin 工程，引入 JNA，并用 NDK 和对应的 Rust target 为各 ABI 构建 `libeasy_transmit_ffi.so`。
 
-生成源码不等于完成目标平台构建。构建目标库无需启用 `bindgen`。
+`test-bindings.sh` 先在 JVM 内验证两个会话，再由 Swift 进程启动独立的 Kotlin 客户端，互发中文文本并逐字节核对返回的文件。它不测试原生 UI、系统文件选择器或真实局域网权限。目标库构建无需启用 `bindgen`。

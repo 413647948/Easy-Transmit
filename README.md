@@ -2,9 +2,22 @@
 
 安卓手机与 Mac 电脑之间的文件高速互传，使用 Rust 开发。
 
-当前是 **M0 / M1 命令行原型**。两个终端可以直连、互发文本和文件，不需要账号、互联网或中转服务器。已提供 Swift / Kotlin 绑定示例，尚无可安装的 macOS 或 Android 应用。
+当前是 **M2 原生客户端原型**。macOS 使用 SwiftUI，Android 使用 Kotlin 和 Jetpack Compose，命令行和两端应用共用同一套 Rust 传输核心。传输只需要两台设备在局域网内能直接互访，不需要账号、互联网或中转服务器。
 
-## 在一台电脑上试用
+## Android 与 Mac 互传
+
+这是供本地构建、联调的源码版本，尚未发布签名安装包。先按各自说明准备工具链，以下命令均从仓库根目录运行：
+
+- [macOS 13+](apps/macos/README.md)：`./apps/macos/build.sh`，然后打开 `target/release/Easy-Transmit.app`。
+- [Android 8.0+，ARM64](apps/android/README.md)：`./scripts/build-android.sh`，调试 APK 输出至 `apps/android/app/build/outputs/apk/debug/`。
+
+1. 首次使用时，双方复制本机配对码，通过已有渠道交换，粘贴到另一台设备。配对码是公开证书，不是密码或一次性验证码。对照两台屏幕上的完整指纹，一致后才确认信任。
+2. Mac 选中手机，点击「开始监听」。在手机输入 Mac 侧栏的局域网地址，例如 `192.168.1.23:7357`，不要填 `0.0.0.0` 或 `127.0.0.1`。按系统提示允许局域网访问和防火墙传入连接。
+3. 连接后可互发文字和文件。可信设备发来的文件会自动保存。Mac 可在访达中定位；Android 可从收件箱导出。发送方可取消当前文件。
+
+请保持两端应用运行。手机发送前会把所选文件流式复制到私有缓存，需要预留额外空间。断开连接后可以忘记设备；忘记不会删除已收到的文件。暂不支持离线排队、后台保活或自动重连。
+
+## 在一台电脑上试用命令行
 
 需要 [rustup](https://rustup.rs/)、C/C++ 编译工具和 CMake。首次构建需要下载依赖。在仓库根目录执行：
 
@@ -32,7 +45,7 @@ cargo build --locked --release -p easy-transmit
 
 连接后，在任一端输入文字并回车。输入 `/send README.md` 发送本仓库的说明文件，接收端校验成功后会显示保存路径。路径可以包含空格，不要加引号。发送中按 `Ctrl+C` 取消当前文件，输入 `/quit` 结束会话。两端可以同时发送，每个方向一次传一个文件。
 
-## 在两台电脑之间连接
+## 在两台电脑之间使用命令行
 
 1. 在两端分别运行 `init`，把身份保存在各自的私有目录。**只交换 `public.der`，不要发送 `identity.key` 或整个目录。** 原型用本地文件存储私钥，尚未接入系统密钥库。
 2. 对收到的证书运行 `easy-transmit fingerprint 对方证书.der`，通过可信渠道与对方 `init` 输出的完整指纹核对。将核对过的文件传给 `--peer`，将本机身份目录传给 `--identity`。重新生成身份后需要重新核对。
@@ -50,7 +63,7 @@ cargo build --locked --release -p easy-transmit
 
 - [`crates/core`](crates/core)：设备身份、TLS 会话、分帧和文件传输。
 - [`tools/cli`](tools/cli)：命令行交互和双进程集成测试。
-- [`crates/ffi`](crates/ffi/README.md)：UniFFI 生成 Swift / Kotlin 绑定的步骤，目前只导出协议版本与证书指纹。
+- [`crates/ffi`](crates/ffi/README.md)：原生会话接口、UniFFI 绑定生成与 Swift ↔ Kotlin 双进程互传测试。
 
 ```sh
 cargo fmt --all -- --check
