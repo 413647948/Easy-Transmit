@@ -54,25 +54,46 @@ struct LocalSetup {
     }
 }
 
+// Match the invitation parser's private and link-local IPv4 ranges. Unlike
+// the loopback test client, another device cannot connect to 127.0.0.1.
+func isPairingAddress(_ address: String) -> Bool {
+    let octets = address.split(separator: ".", omittingEmptySubsequences: false).map { UInt8($0) }
+    guard octets.count == 4, let first = octets[0], let second = octets[1],
+          octets[2] != nil, octets[3] != nil else { return false }
+    return first == 10 || (first == 172 && (16...31).contains(second))
+        || (first == 192 && second == 168) || (first == 169 && second == 254)
+}
+
 func localAddresses() -> [String] {
     var head: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&head) == 0, let first = head else { return [] }
     defer { freeifaddrs(first) }
 
-    var addresses: [String] = []
+    // Prefer Wi-Fi/Ethernet over bridges, retaining the latter for e.g. Internet Sharing.
+    var preferred: [String] = []
+    var other: [String] = []
     var cursor = head
     while let current = cursor {
         let interface = current.pointee
         cursor = interface.ifa_next
         guard interface.ifa_flags & UInt32(IFF_UP) != 0,
-              interface.ifa_flags & UInt32(IFF_LOOPBACK) == 0,
+              interface.ifa_flags & UInt32(IFF_RUNNING) != 0,
+              interface.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
               let address = interface.ifa_addr, Int32(address.pointee.sa_family) == AF_INET
         else { continue }
         var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
         if getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
                        nil, 0, NI_NUMERICHOST) == 0 {
-            addresses.append(String(cString: host))
+            let ip = String(cString: host)
+            guard let octet = ip.split(separator: ".").first.flatMap({ UInt8($0) }),
+                  (1...223).contains(octet), octet != 127,
+                  !preferred.contains(ip), !other.contains(ip) else { continue }
+            if String(cString: interface.ifa_name).hasPrefix("en") {
+                preferred.append(ip)
+            } else {
+                other.append(ip)
+            }
         }
     }
-    return addresses
+    return preferred + other
 }

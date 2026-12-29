@@ -19,7 +19,7 @@ struct EasyTransmitApp: App {
                     HStack(spacing: 0) {
                         Sidebar(model: model, local: local, pairing: $pairing)
                         Divider()
-                        Conversation(model: model, inbox: local.inbox, pairing: $pairing)
+                        Conversation(model: model, local: local, pairing: $pairing)
                     }
                     .sheet(isPresented: $pairing) {
                         PairingSheet(local: local.device, confirm: model.select)
@@ -92,7 +92,7 @@ private struct Sidebar: View {
             HStack {
                 Label("可信设备", systemImage: "checkmark.shield").font(.headline)
                 Spacer()
-                Button("添加…") { pairing = true }
+                Button("手动配对…") { pairing = true }
             }
             if let peer = model.peer {
                 Picker("可信设备", selection: Binding(
@@ -166,6 +166,10 @@ private struct Sidebar: View {
         let port = bound.split(separator: ":").last ?? "7357"
         let addresses = bound.hasPrefix("0.0.0.0:") ? model.addresses.map { "\($0):\(port)" } : [bound]
         return VStack(alignment: .leading, spacing: 5) {
+            if model.discoveryUnavailable {
+                Text("无法发布局域网服务，请在手机上手动输入地址。")
+                    .foregroundStyle(.orange)
+            }
             HStack {
                 Text("告诉对方同一局域网内的地址").foregroundStyle(.secondary)
                 Spacer()

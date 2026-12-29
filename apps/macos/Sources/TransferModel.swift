@@ -20,7 +20,10 @@ struct Message: Identifiable {
 }
 
 @MainActor
-final class TransferModel: ObservableObject {
+final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
+    static let transferPort: UInt16 = 7357
+    static let defaultBind = "0.0.0.0:\(transferPort)"
+
     enum Phase: String {
         case idle = "未连接"
         case starting = "正在启动"
@@ -39,14 +42,16 @@ final class TransferModel: ObservableObject {
     @Published private(set) var sending: TransferEvent?
     @Published private(set) var receiving: TransferEvent?
     @Published private(set) var cancelling = false
+    @Published private(set) var discoveryUnavailable = false
     @Published var listen = true
-    @Published var bindAddress = "0.0.0.0:7357"
+    @Published var bindAddress = TransferModel.defaultBind
     @Published var remoteAddress = ""
     @Published var draft = ""
     @Published var failure: String?
 
     private var session: TransferSession?
     private var polling: Task<Void, Never>?
+    private var advertisement: NetService?
 
     var peer: Device? { devices.first }
     var active: Bool { phase != .idle }
@@ -83,6 +88,14 @@ final class TransferModel: ObservableObject {
         local.trusted = devices
     }
 
+    func listenAfterPairing(_ phone: Device) {
+        guard !active, let local, phone.id != local.device.id else { return }
+        select(devices.first { $0.id == phone.id } ?? phone)
+        listen = true
+        bindAddress = Self.defaultBind
+        start()
+    }
+
     func forget() {
         guard !active, peer != nil else { return }
         devices.removeFirst()
@@ -112,6 +125,7 @@ final class TransferModel: ObservableObject {
     }
 
     func disconnect() {
+        stopAdvertising()
         guard let session else { return }
         polling?.cancel()
         polling = nil
@@ -123,6 +137,34 @@ final class TransferModel: ObservableObject {
         phase = .idle
         endpoint = ""
         append(.notice("连接已结束"))
+    }
+
+    // Use only the transfer listener's bound port (including an OS-assigned
+    // port for :0). Bonjour advertises an existing socket; it must not bind one.
+    private func advertiseListener() {
+        stopAdvertising()
+        guard listen, let local, let suffix = endpoint.split(separator: ":").last,
+              let port = UInt16(suffix), port != 0 else { return }
+        let name = "Easy-Transmit-" + local.device.id.prefix(16).lowercased()
+        let service = NetService(domain: "local.", type: "_easytransmit._tcp.", name: name, port: Int32(port))
+        advertisement = service
+        service.delegate = self
+        service.publish(options: .noAutoRename)
+    }
+
+    private func stopAdvertising() {
+        advertisement?.delegate = nil
+        advertisement?.stop()
+        advertisement = nil
+        discoveryUnavailable = false
+    }
+
+    nonisolated func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        Task { @MainActor [weak self] in
+            guard let self, self.advertisement === sender else { return }
+            self.stopAdvertising()
+            self.discoveryUnavailable = true
+        }
     }
 
     func sendText() {
@@ -166,7 +208,9 @@ final class TransferModel: ObservableObject {
                 phase = .listening
                 endpoint = event.value
                 refreshAddresses()
+                advertiseListener()
             case "connected":
+                stopAdvertising()
                 phase = .connected
                 endpoint = event.value
                 append(.notice("已与 \(peer?.name ?? "对方") 建立加密连接"))
@@ -193,6 +237,7 @@ final class TransferModel: ObservableObject {
                 receiving = nil
                 append(.notice("对方已取消发送"))
             case "error":
+                stopAdvertising()
                 failure = event.value
             case "closed":
                 disconnect()

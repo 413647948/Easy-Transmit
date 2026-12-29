@@ -29,12 +29,20 @@ struct CopyButton: View {
 
 struct Fingerprint: View {
     let device: Device
+    var centered = false
+
+    private var grouped: String {
+        stride(from: 0, to: device.id.count, by: 8)
+            .map { String(device.id.dropFirst($0).prefix(8)) }
+            .joined(separator: " ")
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: centered ? .center : .leading, spacing: 5) {
             Text("\(device.name)指纹").font(.caption).foregroundStyle(.secondary)
-            Text(device.id)
-                .font(.system(.caption, design: .monospaced))
+            Text(grouped)
+                .font(.system(centered ? .body : .caption, design: .monospaced))
+                .multilineTextAlignment(centered ? .center : .leading)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }

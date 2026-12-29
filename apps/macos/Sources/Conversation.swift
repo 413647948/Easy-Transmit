@@ -4,9 +4,11 @@ import UniformTypeIdentifiers
 
 struct Conversation: View {
     @ObservedObject var model: TransferModel
-    let inbox: URL
+    let local: LocalSetup
     @Binding var pairing: Bool
     @State private var choosingFile = false
+    @State private var scanning = false
+    @State private var confirmStop = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,8 +20,11 @@ struct Conversation: View {
                         .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Spacer()
+                if !model.connected && !model.messages.isEmpty {
+                    scanButton
+                }
                 Button {
-                    NSWorkspace.shared.open(inbox)
+                    NSWorkspace.shared.open(local.inbox)
                 } label: {
                     Label("收件箱", systemImage: "tray")
                 }
@@ -41,6 +46,27 @@ struct Conversation: View {
             composer.padding(16)
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .sheet(isPresented: $scanning) {
+            ScanPairingSheet(local: local, confirm: model.listenAfterPairing)
+        }
+        .alert("停止当前连接尝试并扫码配对？", isPresented: $confirmStop) {
+            Button("取消", role: .cancel) {}
+            Button("停止并配对") {
+                guard !model.connected else { return }
+                model.disconnect()
+                scanning = true
+            }
+        }
+    }
+
+    private var scanButton: some View {
+        Button {
+            if model.active { confirmStop = true } else { scanning = true }
+        } label: {
+            Label("扫码配对", systemImage: "qrcode")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
     }
 
     private var statusColor: Color {
@@ -55,16 +81,16 @@ struct Conversation: View {
                 .foregroundStyle(Color.accentColor)
             if model.peer == nil {
                 Text("在两台设备之间互传").font(.title2.bold())
-                Text("互换配对码并核对指纹，即可发送文字和文件。")
+                Text("用同一局域网内的手机扫描本机二维码，再核对指纹。")
                     .foregroundStyle(.secondary)
-                Button("添加可信设备…") { pairing = true }
-                    .controlSize(.large)
-                    .buttonStyle(.borderedProminent)
+                scanButton
+                Button("手动配对…") { pairing = true }.buttonStyle(.link)
             } else {
                 Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
-                Text(model.listen ? "本机开始监听后，请在对方设备上输入本机局域网地址。" :
+                Text(model.listen ? "本机开始监听后，请在手机上发现本机或输入本机局域网地址。" :
                         "让对方先开始监听，再从左侧输入对方的地址并连接。")
                     .foregroundStyle(.secondary)
+                if !model.connected { scanButton }
             }
         }
         .multilineTextAlignment(.center)

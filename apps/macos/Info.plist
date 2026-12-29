@@ -21,6 +21,10 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Easy-Transmit 需要通过局域网连接你已核对指纹的设备，以便双向传输文字和文件。</string>
+    <string>Easy-Transmit 需要使用局域网进行扫码配对，让手机发现正在监听的 Mac，并与可信设备互传文字和文件。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_easytransmit._tcp</string>
+    </array>
 </dict>
 </plist>
