@@ -19,7 +19,20 @@ private fun TransferSession.await(kind: String): TransferEvent {
     error("Timed out waiting for $kind")
 }
 
-fun main() {
+fun main(args: Array<String>) {
+    if (args.isNotEmpty()) {
+        // A separate Swift process is the listener in the cross-language test.
+        val (phone, macCode, inbox, address) = args
+        TransferSession(phone, macCode, inbox, address, false).use { b ->
+            b.await("connected")
+            b.sendText("你好，Swift")
+            check(b.await("text").value == "你好，Kotlin")
+            b.sendFile(b.await("received").value)
+            b.await("sent")
+            b.await("closed")
+        }
+        return
+    }
     val dir = Files.createTempDirectory("easy-transmit-").toFile()
     try {
         val mac = File(dir, "mac").path
