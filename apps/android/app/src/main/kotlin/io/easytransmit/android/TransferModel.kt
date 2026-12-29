@@ -1,0 +1,282 @@
+package io.easytransmit.android
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.easy_transmit_ffi.TransferEvent
+import uniffi.easy_transmit_ffi.TransferException
+import uniffi.easy_transmit_ffi.TransferSession
+import uniffi.easy_transmit_ffi.localCertificate
+import uniffi.easy_transmit_ffi.peerFingerprint
+
+internal data class Message(val text: String, val mine: Boolean, val file: String? = null)
+internal data class Progress(val title: String, val done: ULong = 0u, val total: ULong = 0u)
+
+internal class TransferModel(app: Application) : AndroidViewModel(app) {
+    private val files = TransferFiles(app)
+    private val preferences by lazy { app.getSharedPreferences("devices", Context.MODE_PRIVATE) }
+    var localCode by mutableStateOf("")
+        private set
+    var localPrint by mutableStateOf("")
+        private set
+    var address by mutableStateOf("")
+    var peerCode by mutableStateOf("")
+        private set
+    var peerPrint by mutableStateOf("")
+        private set
+    var trusted by mutableStateOf(false)
+        private set
+    var busy by mutableStateOf(true)
+        private set
+    var notice by mutableStateOf<String?>(null)
+
+    private var session by mutableStateOf<TransferSession?>(null)
+    val active get() = session != null
+    var connected by mutableStateOf(false)
+        private set
+    var closing by mutableStateOf(false)
+        private set
+    val messages = mutableStateListOf<Message>()
+    var draft by mutableStateOf("")
+    var outgoing by mutableStateOf<Progress?>(null)
+        private set
+    var incoming by mutableStateOf<Progress?>(null)
+        private set
+    private var copyJob: Job? = null
+    private var fileResult: CompletableDeferred<String>? = null
+    val inbox = mutableStateListOf<String>()
+    var exporting by mutableStateOf(false)
+        private set
+    var exportName: String? = null
+
+    init {
+        viewModelScope.launch {
+            try {
+                val (code, fingerprint, received) = withContext(Dispatchers.IO) {
+                    val code = localCertificate(files.identity.path)
+                    Triple(code, peerFingerprint(code), files.openInbox())
+                }
+                inbox.addAll(received)
+                localCode = code
+                localPrint = fingerprint
+                // Bind the pin to this installation's identity, not to the IP address.
+                val saved = withContext(Dispatchers.IO) { preferences.getString(code, null) }
+                if (saved != null) {
+                    address = saved.substringAfter('\n', "")
+                    validateCode(saved.substringBefore('\n'))
+                    trusted = peerPrint.isNotEmpty()
+                }
+            } catch (e: Exception) {
+                report(e, "初始化失败，请检查可用空间后重启应用")
+            } catch (_: LinkageError) {
+                notice = "无法加载传输组件，请检查安装包与设备架构"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun changeCode(code: String) {
+        if (busy || trusted || active || localCode.isEmpty()) return
+        validateCode(code)
+    }
+
+    private fun validateCode(code: String) {
+        peerPrint = ""
+        peerCode = code.filterNot { it.isWhitespace() }.take(4097)
+        notice = null
+        if (peerCode.isEmpty()) return
+        try {
+            val fingerprint = peerFingerprint(peerCode)
+            if (fingerprint == localPrint) notice = "这是本机的配对码，请粘贴 Mac 的配对码"
+            else peerPrint = fingerprint
+        } catch (e: Exception) {
+            report(e, "请粘贴完整的 Mac 配对码")
+        }
+    }
+
+    // The dialog passes the exact fingerprint that the user just confirmed.
+    fun setTrust(confirmed: String?) {
+        if (busy || active || localCode.isEmpty()) return
+        if (confirmed != null && (peerPrint.isEmpty() || confirmed != peerPrint)) return
+        busy = true
+        viewModelScope.launch {
+            try {
+                val record = if (confirmed != null) "$peerCode\n$address" else null
+                val key = localCode
+                check(withContext(Dispatchers.IO) {
+                    preferences.edit().clear().putString(key, record).commit()
+                })
+                trusted = confirmed != null
+                if (!trusted) {
+                    validateCode("")
+                    address = ""
+                    messages.clear()
+                    draft = ""
+                }
+                notice = null
+            } catch (e: Exception) {
+                report(e, "无法保存设备设置，请重试")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun connect() {
+        if (!trusted || active || busy) return
+        address = address.trim().let { if (':' in it || it.isEmpty()) it else "$it:7357" }
+        try {
+            val handle = TransferSession(files.identity.path, peerCode, files.inbox.path, address, false)
+            session = handle
+            notice = null
+            viewModelScope.launch {
+                try {
+                    while (true) {
+                        val event = handle.nextEvent()
+                        if (event == null) delay(100)
+                        else if (event.kind == "closed") break
+                        else receive(event)
+                    }
+                } catch (e: Exception) {
+                    report(e, "传输中断，请重新连接")
+                } finally {
+                    handle.disconnect()
+                    handle.close()
+                    copyJob?.cancel()
+                    session = null
+                    connected = false
+                    closing = false
+                    incoming = null
+                }
+            }
+        } catch (e: Exception) {
+            report(e, "无法连接，请检查地址与配对码")
+        }
+    }
+
+    fun disconnect() {
+        closing = true
+        copyJob?.cancel()
+        session?.disconnect()
+    }
+
+    private fun receive(event: TransferEvent) {
+        when (event.kind) {
+            "connected" -> {
+                connected = true
+                preferences.edit().putString(localCode, "$peerCode\n$address").apply()
+            }
+            "text", "sent_text" -> append(Message(event.value, event.kind == "sent_text"))
+            "sending" -> outgoing = Progress(
+                "正在发送 · ${safeName(File(event.value).name)}", event.transferred, event.total
+            )
+            "receiving" -> incoming = Progress("正在接收", event.transferred, event.total)
+            "sent", "rejected", "cancelled" -> fileResult?.complete(event.kind)
+            "peer_cancelled" -> {
+                incoming = null
+                notice = "Mac 已取消发送"
+            }
+            "received" -> {
+                incoming = null
+                val name = files.receivedName(event.value)
+                inbox.add(0, name)
+                append(Message("已收到 · ${safeName(name)}", false, name))
+            }
+            "error" -> notice = safeDetail(event.value, "传输中断，请检查网络和剩余空间")
+        }
+    }
+
+    private fun append(message: Message) {
+        messages.add(0, message)
+        if (messages.size > 100) messages.removeAt(messages.lastIndex)
+    }
+
+    fun sendText() {
+        val handle = session ?: return
+        if (!connected || closing || draft.isBlank()) return
+        try {
+            handle.sendText(draft)
+            draft = ""
+        } catch (e: Exception) {
+            report(e, "消息发送失败")
+        }
+    }
+
+    fun sendFile(uri: Uri) {
+        val handle = session ?: return
+        if (!connected || closing || outgoing != null) return
+        outgoing = Progress("正在准备文件")
+        copyJob = viewModelScope.launch {
+            var stage: File? = null
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val directory = files.newStage()
+                    stage = directory
+                    files.stage(uri, directory)
+                }
+                val result = CompletableDeferred<String>()
+                fileResult = result
+                handle.sendFile(file.path)
+                outgoing = Progress("等待接收 · ${file.name}")
+                when (result.await()) {
+                    "sent" -> append(Message("已发送 · ${file.name}", true))
+                    "rejected" -> notice = "Mac 已有同名文件，未覆盖"
+                    "cancelled" -> notice = "已取消发送"
+                }
+            } catch (e: Exception) {
+                report(e, "文件发送失败，请检查读取权限和剩余空间")
+            } finally {
+                fileResult = null
+                withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
+                outgoing = null
+            }
+        }
+    }
+
+    fun cancelFile() {
+        if (fileResult == null) copyJob?.cancel() else session?.cancelFile()
+    }
+
+    fun export(uri: Uri?) {
+        val name = exportName ?: return
+        exportName = null
+        if (uri == null || exporting || name !in inbox) return
+        exporting = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { files.export(name, uri) }
+                notice = "已导出 · ${safeName(name)}"
+            } catch (e: Exception) {
+                report(e, "导出失败，请换个位置重试")
+            } finally {
+                exporting = false
+            }
+        }
+    }
+
+    private fun report(e: Exception, fallback: String) {
+        if (e is CancellationException) throw e
+        notice = if (e is TransferException.Failed) safeDetail(e.detail, fallback) else fallback
+    }
+
+    private fun safeDetail(detail: String, fallback: String): String =
+        detail.substringBefore(": ").takeIf { text ->
+            text.length in 1..100 && text.none { it in "/\\" || it.isISOControl() }
+        } ?: fallback
+}
