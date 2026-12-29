@@ -3,6 +3,7 @@ package io.easytransmit.android
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -16,16 +17,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.easy_transmit_ffi.PairingClient
 import uniffi.easy_transmit_ffi.TransferEvent
 import uniffi.easy_transmit_ffi.TransferException
 import uniffi.easy_transmit_ffi.TransferSession
 import uniffi.easy_transmit_ffi.localCertificate
+import uniffi.easy_transmit_ffi.parseInvitation
 import uniffi.easy_transmit_ffi.peerFingerprint
 
 internal data class Message(val text: String, val mine: Boolean, val file: String? = null)
 internal data class Progress(val title: String, val done: ULong = 0u, val total: ULong = 0u)
+
+// An in-memory, single-use confirmation. Never serialize or log the invitation.
+internal class ScannedMac(
+    val invitation: String, val certificate: String, val fingerprint: String, val address: String
+)
 
 internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private val files = TransferFiles(app)
@@ -45,8 +55,15 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     var notice by mutableStateOf<String?>(null)
 
-    private var session by mutableStateOf<TransferSession?>(null)
-    val active get() = session != null
+    var scannedMac by mutableStateOf<ScannedMac?>(null)
+        private set
+    private var pairingJob by mutableStateOf<Job?>(null)
+    val waitingForMac get() = pairingJob != null
+
+    private var session: TransferSession? = null
+    private var filePickerSession: TransferSession? = null
+    var active by mutableStateOf(false)
+        private set
     var connected by mutableStateOf(false)
         private set
     var closing by mutableStateOf(false)
@@ -91,8 +108,68 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val canPair get() = !busy && !trusted && !active && localCode.isNotEmpty()
+
+    fun reviewInvitation(text: String) {
+        if (!canPair || scannedMac != null) return
+        try {
+            val info = parseInvitation(text)
+            val fingerprint = peerFingerprint(info.certificate)
+            if (fingerprint == localPrint) {
+                notice = "不能与本机配对"
+                return
+            }
+            notice = null
+            scannedMac = ScannedMac(text, info.certificate, fingerprint, info.address)
+        } catch (e: Exception) {
+            report(e, "无效的配对邀请，请重新扫描 Mac 上的二维码")
+        }
+    }
+
+    fun requestPairing(confirmed: ScannedMac) {
+        // A permission result must still belong to the exact scan the user approved.
+        if (!canPair || confirmed !== scannedMac || waitingForMac) return
+        notice = null
+        viewModelScope.launch {
+            pairingJob = coroutineContext.job
+            try {
+                val result = withTimeoutOrNull(120_000) {
+                    PairingClient(files.identity.path, confirmed.invitation).use { client ->
+                        try {
+                            var event = client.nextEvent()
+                            while (event == null) {
+                                delay(100)
+                                event = client.nextEvent()
+                            }
+                            event
+                        } finally {
+                            client.cancel()
+                        }
+                    }
+                }
+                when {
+                    result == null -> notice = "配对超时，请重新生成二维码"
+                    result.kind == "error" -> notice = safeDetail(result.value, "配对失败，请重新扫码")
+                    result.kind != "paired" -> notice = "配对已结束，未信任设备"
+                    result.value != confirmed.certificate -> notice = "Mac 证书不一致，已取消配对"
+                    else -> saveTrust(result.value, confirmed.fingerprint, confirmed.address, autoConnect = true)
+                }
+            } catch (e: Exception) {
+                report(e, "配对失败，请重新扫码")
+            } finally {
+                pairingJob = null
+                scannedMac = null
+            }
+        }
+    }
+
+    fun cancelPairing() {
+        pairingJob?.cancel()
+        scannedMac = null
+    }
+
     fun changeCode(code: String) {
-        if (busy || trusted || active || localCode.isEmpty()) return
+        if (!canPair || scannedMac != null) return
         validateCode(code)
     }
 
@@ -112,65 +189,93 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     // The dialog passes the exact fingerprint that the user just confirmed.
     fun setTrust(confirmed: String?) {
-        if (busy || active || localCode.isEmpty()) return
-        if (confirmed != null && (peerPrint.isEmpty() || confirmed != peerPrint)) return
+        if (busy || active || scannedMac != null || localCode.isEmpty()) return
+        if (confirmed == null) {
+            if (trusted) saveTrust(null, "", "")
+        } else if (!trusted && peerPrint.isNotEmpty() && confirmed == peerPrint) {
+            saveTrust(peerCode, confirmed, address)
+        }
+    }
+
+    private fun saveTrust(code: String?, fingerprint: String, target: String, autoConnect: Boolean = false) {
         busy = true
         viewModelScope.launch {
             try {
-                val record = if (confirmed != null) "$peerCode\n$address" else null
+                val compact = code?.filterNot { it.isWhitespace() }
+                val record = compact?.let { "$it\n$target" }
                 val key = localCode
                 check(withContext(Dispatchers.IO) {
                     preferences.edit().clear().putString(key, record).commit()
                 })
-                trusted = confirmed != null
+                peerCode = compact.orEmpty()
+                peerPrint = fingerprint
+                address = target
+                trusted = compact != null
                 if (!trusted) {
-                    validateCode("")
-                    address = ""
                     messages.clear()
                     draft = ""
                 }
                 notice = null
             } catch (e: Exception) {
                 report(e, "无法保存设备设置，请重试")
+                return@launch
             } finally {
                 busy = false
             }
+            if (autoConnect) startSession(afterPairing = true)
         }
     }
 
-    fun connect() {
+    fun connect() = startSession(afterPairing = false)
+
+    private fun startSession(afterPairing: Boolean) {
         if (!trusted || active || busy) return
         address = address.trim().let { if (':' in it || it.isEmpty()) it else "$it:7357" }
-        try {
-            val handle = TransferSession(files.identity.path, peerCode, files.inbox.path, address, false)
-            session = handle
-            notice = null
-            viewModelScope.launch {
-                try {
-                    while (true) {
-                        val event = handle.nextEvent()
-                        if (event == null) delay(100)
-                        else if (event.kind == "closed") break
-                        else receive(event)
+        active = true
+        notice = null
+        viewModelScope.launch {
+            // Mac switches from the one-shot pairing endpoint to its transfer listener.
+            val retryUntil = if (afterPairing) SystemClock.elapsedRealtime() + 8_000 else 0L
+            try {
+                while (!closing) {
+                    val handle = TransferSession(files.identity.path, peerCode, files.inbox.path, address, false)
+                    session = handle
+                    var retry = false
+                    try {
+                        while (true) {
+                            val event = handle.nextEvent()
+                            if (event == null) delay(100)
+                            else if (event.kind == "closed") break
+                            else if (event.kind == "error" && !connected && !closing &&
+                                SystemClock.elapsedRealtime() < retryUntil
+                            ) {
+                                retry = true
+                                break
+                            } else receive(event)
+                        }
+                    } finally {
+                        handle.disconnect()
+                        handle.close()
+                        session = null
                     }
-                } catch (e: Exception) {
-                    report(e, "传输中断，请重新连接")
-                } finally {
-                    handle.disconnect()
-                    handle.close()
-                    copyJob?.cancel()
-                    session = null
-                    connected = false
-                    closing = false
-                    incoming = null
+                    if (!retry) break
+                    delay(500)
                 }
+            } catch (e: Exception) {
+                report(e, "无法连接或传输中断，请检查地址后重试")
+            } finally {
+                filePickerSession = null
+                copyJob?.cancel()
+                active = false
+                connected = false
+                closing = false
+                incoming = null
             }
-        } catch (e: Exception) {
-            report(e, "无法连接，请检查地址与配对码")
         }
     }
 
     fun disconnect() {
+        if (!active) return
         closing = true
         copyJob?.cancel()
         session?.disconnect()
@@ -218,9 +323,15 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun sendFile(uri: Uri) {
-        val handle = session ?: return
-        if (!connected || closing || outgoing != null) return
+    fun beginFilePick() {
+        filePickerSession = session
+    }
+
+    fun filePicked(uri: Uri?) {
+        // The picker may outlive a disconnect, a new pairing or even this process.
+        val handle = filePickerSession ?: return
+        filePickerSession = null
+        if (uri == null || handle !== session || !connected || closing || outgoing != null) return
         outgoing = Progress("正在准备文件")
         copyJob = viewModelScope.launch {
             var stage: File? = null

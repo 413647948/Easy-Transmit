@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -33,6 +34,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<TransferModel>()
@@ -55,11 +59,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun App(model: TransferModel) {
-    val context = LocalContext.current
-    val permission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
-        if (granted) model.connect() else model.notice = "需要局域网权限才能连接 Mac，请在系统设置中允许"
-    }
-    val open = rememberLauncherForActivityResult(OpenDocument()) { it?.let(model::sendFile) }
+    val open = rememberLauncherForActivityResult(OpenDocument(), model::filePicked)
     val save = rememberLauncherForActivityResult(CreateDocument("application/octet-stream"), model::export)
     val export: (String) -> Unit = { name ->
         model.exportName = name
@@ -74,7 +74,8 @@ private fun App(model: TransferModel) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Easy-Transmit", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold)
+                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                HotspotPanel()
                 TextButton(onClick = { showInbox = true }) {
                     Text(if (model.exporting) "正在导出…" else "收件箱 · ${model.inbox.size}")
                 }
@@ -88,17 +89,15 @@ private fun App(model: TransferModel) {
                     }
                 }
             }
+            val review = model.scannedMac
             when {
                 model.busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                model.active -> Conversation(model, { open.launch(arrayOf("*/*")) }, export)
-                model.localCode.isNotEmpty() -> Pairing(model) {
-                    if (Build.VERSION.SDK_INT >= 37 && context.checkSelfPermission(
-                            Manifest.permission.ACCESS_LOCAL_NETWORK
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                    } else model.connect()
-                }
+                model.active -> Conversation(model, {
+                    model.beginFilePick()
+                    open.launch(arrayOf("*/*"))
+                }, export)
+                review != null -> ReviewPairing(model, review)
+                model.localCode.isNotEmpty() -> Pairing(model)
             }
         }
     }
@@ -126,7 +125,65 @@ private fun App(model: TransferModel) {
 }
 
 @Composable
-private fun Pairing(model: TransferModel, connect: () -> Unit) {
+private fun ScanButton(model: TransferModel) {
+    // CaptureActivity requests CAMERA on launch and never dispatches a scanned URI.
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        if (result.originalIntent?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true) {
+            model.notice = "未获相机权限，可在下方手动配对"
+        } else result.contents?.let(model::reviewInvitation)
+    }
+    Button(onClick = {
+        scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("扫描 Mac 上的 Easy-Transmit 配对二维码")
+            .setOrientationLocked(false).setBeepEnabled(false)
+            .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false))
+    }, modifier = Modifier.fillMaxWidth()) { Text("扫描 Mac 配对二维码") }
+}
+
+@Composable
+private fun NetworkButton(model: TransferModel, label: String, enabled: Boolean = true, action: () -> Unit) {
+    val context = LocalContext.current
+    val permission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
+        if (granted) action() else model.notice = "需要局域网权限才能连接 Mac，请在系统设置中允许"
+    }
+    Button(onClick = {
+        if (Build.VERSION.SDK_INT >= 37 && context.checkSelfPermission(
+                Manifest.permission.ACCESS_LOCAL_NETWORK
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else action()
+    }, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(label) }
+}
+
+@Composable
+private fun ReviewPairing(model: TransferModel, mac: ScannedMac) {
+    BackHandler(onBack = model::cancelPairing)
+    Column(
+        Modifier.verticalScroll(rememberScrollState()).padding(vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        if (model.waitingForMac) {
+            Text("等待 Mac 确认", style = MaterialTheme.typography.headlineSmall)
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text("请在 Mac 上逐字核对以下本机指纹，一致后才允许配对。")
+            Text("本机指纹", fontWeight = FontWeight.Bold)
+            Fingerprint(model.localPrint)
+        } else {
+            Text("核对 Mac 指纹", style = MaterialTheme.typography.headlineSmall)
+            Text("请与 Mac 屏幕上的本机指纹逐字核对。双方确认后将自动连接并接收文件。")
+            Text("Mac · ${mac.address}", fontWeight = FontWeight.Bold)
+            Fingerprint(mac.fingerprint)
+            NetworkButton(model, "一致，发送配对请求") { model.requestPairing(mac) }
+        }
+        OutlinedButton(onClick = model::cancelPairing, modifier = Modifier.fillMaxWidth()) {
+            Text("取消配对")
+        }
+    }
+}
+
+@Composable
+private fun Pairing(model: TransferModel) {
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     var verifying by remember { mutableStateOf<String?>(null) }
     var forgetting by remember { mutableStateOf(false) }
@@ -136,8 +193,17 @@ private fun Pairing(model: TransferModel, connect: () -> Unit) {
     ) {
         Text(if (model.trusted) "连接受信任的 Mac" else "与 Mac 配对",
             style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text("让 Mac 在同一局域网内开始监听。双方核对指纹后，连接期间会自动接收文件。",
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (model.trusted) {
+            Text("让 Mac 在同一局域网内开始监听。连接期间会自动接收文件。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            NearbyMac(model.peerPrint) { model.address = it }
+        } else {
+            Text("在同一局域网内打开 Mac 上的配对二维码。扫码在本机完成，仅需相机权限。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ScanButton(model)
+            Text("手动配对", style = MaterialTheme.typography.titleMedium)
+            Text("双方交换配对码，逐字核对指纹后再信任。")
+        }
         OutlinedTextField(
             value = model.address, onValueChange = { model.address = it.take(80) },
             label = { Text("Mac 地址") }, placeholder = { Text("192.168.1.23:7357") },
@@ -174,8 +240,7 @@ private fun Pairing(model: TransferModel, connect: () -> Unit) {
         } else {
             Text("已信任 · Mac 指纹", fontWeight = FontWeight.Bold)
             Fingerprint(model.peerPrint)
-            Button(onClick = connect, enabled = model.address.isNotBlank(),
-                modifier = Modifier.fillMaxWidth()) { Text("连接 Mac") }
+            NetworkButton(model, "连接 Mac", model.address.isNotBlank(), model::connect)
             TextButton(onClick = { forgetting = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
                 Text("忘记此设备", color = MaterialTheme.colorScheme.error)
             }
