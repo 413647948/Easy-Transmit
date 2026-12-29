@@ -15,6 +15,9 @@ cargo +stable run --locked -p easy-transmit-ffi --features bindgen --bin uniffi-
   --language swift --language kotlin --out-dir target/bindings --metadata-no-deps --no-format
 ```
 
-只有启用 `bindgen` 时才编译生成器。生成的 Swift 源码、C 头文件、模块映射和 Kotlin 源码位于 `target/bindings/`，不提交到仓库。修改接口后需重新构建主机库并生成绑定。
+只有启用 `bindgen` 时才编译生成器。产物位于 `target/bindings/`，不提交到仓库。修改接口后需重新构建主机库并生成绑定。
 
-生成源码不等于完成目标平台构建。macOS 的 Swift 工程还需导入生成的 C 模块并链接对应架构的 Rust 库（`.a` 或 `.dylib`）；Android 需用 NDK 和对应的 Rust target 为各 ABI 构建动态库（`.so`），并引入 JNA。构建目标库无需启用 `bindgen`。
+- macOS：将 `easy_transmit_ffi.swift` 加入 Swift 工程，使用 `easy_transmit_ffiFFI.modulemap` 导入同目录的 C 头文件，并链接对应架构的 Rust 库（`.a` 或 `.dylib`）。
+- Android：将 `uniffi/easy_transmit_ffi/easy_transmit_ffi.kt` 加入 Kotlin 工程，引入 JNA，并用 NDK 和对应的 Rust target 为各 ABI 构建 `libeasy_transmit_ffi.so`。
+
+生成源码不等于完成目标平台构建。构建目标库无需启用 `bindgen`。
