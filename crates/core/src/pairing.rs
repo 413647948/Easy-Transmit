@@ -58,6 +58,15 @@ impl Identity {
         certificate_fingerprint(&self.certificate)
     }
 
+    pub fn public_certificate(&self) -> &[u8] {
+        &self.certificate
+    }
+
+    pub fn validate_peer_certificate(der: &[u8]) -> Result<()> {
+        trust(der)?;
+        Ok(())
+    }
+
     pub async fn accept(&self, socket: TcpStream, peer: &[u8]) -> Result<Session> {
         let provider = Arc::new(aws_lc_rs::default_provider());
         let verifier =

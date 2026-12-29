@@ -1,4 +1,60 @@
+use std::{fs, path::Path};
+
+use base64::prelude::*;
+use easy_transmit_core::Identity;
+
+mod session;
+pub use session::{TransferEvent, TransferSession};
+
 uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum TransferError {
+    #[error("{detail}")]
+    Failed { detail: String },
+}
+
+impl TransferError {
+    fn new(message: impl ToString) -> Self {
+        Self::Failed {
+            detail: message.to_string(),
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn local_certificate(identity_dir: String) -> Result<String, TransferError> {
+    let dir = Path::new(&identity_dir);
+    let identity = if dir.try_exists().map_err(TransferError::new)? {
+        Identity::load(dir)
+    } else {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(TransferError::new)?;
+        }
+        Identity::create(dir)
+    }
+    .map_err(TransferError::new)?;
+    Ok(BASE64_STANDARD.encode(identity.public_certificate()))
+}
+
+fn decode_peer(certificate: &str) -> Result<Vec<u8>, TransferError> {
+    if certificate.len() > 4096 {
+        return Err(TransferError::new("配对码过长"));
+    }
+    let compact: String = certificate.split_whitespace().collect();
+    let der = BASE64_STANDARD
+        .decode(compact)
+        .map_err(|_| TransferError::new("配对码格式错误"))?;
+    Identity::validate_peer_certificate(&der).map_err(|_| TransferError::new("无效的配对证书"))?;
+    Ok(der)
+}
+
+#[uniffi::export]
+pub fn peer_fingerprint(certificate: String) -> Result<String, TransferError> {
+    Ok(easy_transmit_core::certificate_fingerprint(&decode_peer(
+        &certificate,
+    )?))
+}
 
 #[uniffi::export]
 pub fn protocol_version() -> u32 {
