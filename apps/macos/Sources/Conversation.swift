@@ -9,6 +9,7 @@ struct Conversation: View {
     @State private var choosingFile = false
     @State private var scanning = false
     @State private var confirmStop = false
+    @State private var dropping = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -46,6 +47,22 @@ struct Conversation: View {
             composer.padding(16)
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
+                    .padding(10)
+                    .overlay {
+                        Text(model.connected ? "松开即可发送文件" : "连接后才能发送文件")
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropping, perform: acceptDrop)
         .sheet(isPresented: $scanning) {
             ScanPairingSheet(local: local, confirm: model.listenAfterPairing)
         }
@@ -57,6 +74,18 @@ struct Conversation: View {
                 scanning = true
             }
         }
+    }
+
+    private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await droppedFile(provider) { urls.append(url) }
+            }
+            model.sendFiles(urls)
+        }
+        return true
     }
 
     private var scanButton: some View {
@@ -81,13 +110,14 @@ struct Conversation: View {
                 .foregroundStyle(Color.accentColor)
             if model.peer == nil {
                 Text("在两台设备之间互传").font(.title2.bold())
-                Text("用同一局域网内的手机扫描本机二维码，再核对指纹。")
+                Text("用同一局域网内的手机扫描本机二维码，再核对指纹。连接后可把文件拖进窗口发送。")
                     .foregroundStyle(.secondary)
                 scanButton
                 Button("手动配对…") { pairing = true }.buttonStyle(.link)
             } else {
                 Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
-                Text(model.listen ? "本机开始监听后，请在手机上发现本机或输入本机局域网地址。" :
+                Text(model.connected ? "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" :
+                        model.listen ? "本机开始监听后，请在手机上发现本机或输入本机局域网地址。" :
                         "让对方先开始监听，再从左侧输入对方的地址并连接。")
                     .foregroundStyle(.secondary)
                 if !model.connected { scanButton }
@@ -120,10 +150,10 @@ struct Conversation: View {
             } label: {
                 Label("发送文件", systemImage: "paperclip")
             }
-            .disabled(model.sending != nil)
-            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
+            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data],
+                          allowsMultipleSelection: true) { result in
                 switch result {
-                case .success(let url): model.sendFile(url)
+                case .success(let urls): model.sendFiles(urls)
                 case .failure(let error): model.failure = explanation(error)
                 }
             }
@@ -224,5 +254,23 @@ private struct TransferRow: View {
 
     private func bytes(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file)
+    }
+}
+
+private func droppedFile(_ provider: NSItemProvider) async -> URL? {
+    await withCheckedContinuation { continuation in
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let value = item as? URL {
+                url = value
+            } else if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let text = item as? String {
+                url = URL(string: text)
+            } else {
+                url = nil
+            }
+            continuation.resume(returning: url)
+        }
     }
 }
