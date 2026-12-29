@@ -68,9 +68,11 @@ async fn concurrent_bidirectional_transfers_and_cancellation() {
     let a_in = dir.path().join("a-in");
     let b_in = dir.path().join("b-in");
     let photo = dir.path().join("照片 1.png");
+    let binary = dir.path().join("binary");
     let empty = dir.path().join("empty");
     let data: Vec<u8> = (0..1_234_567).map(|i| i as u8).collect();
     fs::write(&photo, &data).unwrap();
+    fs::write(&binary, &data[..900_001]).unwrap();
     fs::write(&empty, []).unwrap();
     let cancel = CancellationToken::new();
     let active = CancellationToken::new();
@@ -81,9 +83,10 @@ async fn concurrent_bidirectional_transfers_and_cancellation() {
         a_tx.text("still connected").await?;
         let (first, second) = tokio::try_join!(
             a_tx.file(&photo, &active, |_| {}),
-            b_tx.file(&empty, &active, |_| {}),
+            b_tx.file(&binary, &active, |_| {}),
         )?;
         assert_eq!((first, second), (Outcome::Saved, Outcome::Saved));
+        assert_eq!(b_tx.file(&empty, &active, |_| {}).await?, Outcome::Saved);
         fs::write(&photo, b"new contents")?;
         assert_eq!(
             a_tx.file(&photo, &active, |_| {}).await?,
@@ -101,8 +104,40 @@ async fn concurrent_bidirectional_transfers_and_cancellation() {
     assert!(events.contains(&Event::Cancelled));
     assert!(events.contains(&Event::Text("still connected".into())));
     assert_eq!(fs::read(b_in.join("照片 1.png")).unwrap(), data);
+    assert_eq!(fs::read(a_in.join("binary")).unwrap(), data[..900_001]);
     assert_eq!(fs::metadata(a_in.join("empty")).unwrap().len(), 0);
     assert_eq!(b_in.read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn disconnect_discards_partial_file() {
+    let dir = tempdir().unwrap();
+    let (a, b) = sessions(dir.path(), false, false).await;
+    let (mut a_tx, a_rx) = a.unwrap().split();
+    let (_b_tx, b_rx) = b.unwrap().split();
+    let source = dir.path().join("interrupted");
+    let inbox = dir.path().join("inbox");
+    fs::write(&source, vec![42; 2_000_000]).unwrap();
+    let received_chunk = CancellationToken::new();
+    let disconnect = async {
+        let active = CancellationToken::new();
+        tokio::select! {
+            _ = received_chunk.cancelled() => {}
+            result = a_tx.file(&source, &active, |_| {}) => panic!("unexpected send result: {result:?}"),
+            result = a_rx.run(dir.path(), |_| {}) => panic!("unexpected receive result: {result:?}"),
+        }
+        drop(a_tx);
+    };
+    let (_, result) = tokio::join!(
+        disconnect,
+        b_rx.run(&inbox, |event| {
+            if let Event::Receiving(_) = event {
+                received_chunk.cancel();
+            }
+        })
+    );
+    assert!(result.is_err());
+    assert_eq!(inbox.read_dir().unwrap().count(), 0);
 }
 
 #[tokio::test]
