@@ -1,6 +1,7 @@
 use std::{fs, io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -21,6 +22,8 @@ use crate::{PROTOCOL_VERSION, certificate_fingerprint};
 
 const DNS_NAME: &str = "easy-transmit.invalid";
 const ALPN: &[u8] = b"easy-transmit";
+const PAIR_ALPN: &[u8] = b"easy-transmit-pair/1";
+const MAX_CERT: usize = 3072;
 
 pub struct Identity {
     certificate: CertificateDer<'static>,
@@ -28,6 +31,24 @@ pub struct Identity {
 }
 
 pub struct Session(pub(crate) TlsStream<TcpStream>);
+
+/// A certificate proposal is not a transfer session. Only the normal, mutually
+/// authenticated transport can read or write user data.
+pub struct PendingPair {
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    pub certificate: Vec<u8>,
+}
+
+impl PendingPair {
+    pub async fn respond(mut self, allow: bool) -> Result<()> {
+        self.stream.write_u8(u8::from(allow)).await?;
+        self.stream.flush().await?;
+        if allow {
+            ensure!(self.stream.read_u8().await? == 1, "配对未确认");
+        }
+        Ok(())
+    }
+}
 
 impl Identity {
     /// Create a fresh directory. Never replace an existing pairing.
@@ -65,6 +86,66 @@ impl Identity {
     pub fn validate_peer_certificate(der: &[u8]) -> Result<()> {
         trust(der)?;
         Ok(())
+    }
+
+    /// The phone pins the Mac certificate from the QR before sending the
+    /// single-use invitation secret or its public certificate.
+    pub async fn propose_pair(
+        &self,
+        socket: TcpStream,
+        mac: &[u8],
+        token: &[u8; 32],
+    ) -> Result<()> {
+        let mut config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&TLS13])?
+                .with_root_certificates(trust(mac)?)
+                .with_no_client_auth();
+        config.alpn_protocols = vec![PAIR_ALPN.to_vec()];
+        let connector = TlsConnector::from(Arc::new(config));
+        let mut stream = connector.connect(DNS_NAME.try_into()?, socket).await?;
+        let (_, tls) = stream.get_ref();
+        check_peer(tls, mac, PAIR_ALPN)?;
+        ensure!(self.certificate.len() <= MAX_CERT, "本机证书过长");
+        stream.write_all(token).await?;
+        stream.write_u16(self.certificate.len() as u16).await?;
+        stream.write_all(&self.certificate).await?;
+        stream.flush().await?;
+        ensure!(stream.read_u8().await? == 1, "Mac 已拒绝配对");
+        stream.write_u8(1).await?;
+        stream.flush().await?;
+        Ok(())
+    }
+
+    pub async fn receive_proposal(
+        &self,
+        socket: TcpStream,
+        token: &[u8; 32],
+    ) -> Result<PendingPair> {
+        let mut config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(vec![self.certificate.clone()], self.key.clone_key().into())?;
+        config.alpn_protocols = vec![PAIR_ALPN.to_vec()];
+        let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket).await?;
+        ensure!(
+            stream.get_ref().1.alpn_protocol() == Some(PAIR_ALPN),
+            "无效协议"
+        );
+        let mut received = [0; 32];
+        stream.read_exact(&mut received).await?;
+        ensure!(bool::from(token.ct_eq(&received)), "配对邀请无效");
+        let len = stream.read_u16().await? as usize;
+        ensure!(len <= MAX_CERT, "对方证书过长");
+        let mut certificate = vec![0; len];
+        stream.read_exact(&mut certificate).await?;
+        ensure!(certificate != self.public_certificate(), "不能与自身配对");
+        Self::validate_peer_certificate(&certificate)?;
+        Ok(PendingPair {
+            stream,
+            certificate,
+        })
     }
 
     pub async fn accept(&self, socket: TcpStream, peer: &[u8]) -> Result<Session> {
@@ -111,6 +192,16 @@ fn trust(peer: &[u8]) -> Result<RootCertStore> {
     Ok(roots)
 }
 
+fn check_peer(state: &tokio_rustls::rustls::CommonState, peer: &[u8], alpn: &[u8]) -> Result<()> {
+    let leaf = state.peer_certificates().and_then(|chain| chain.first());
+    ensure!(
+        leaf.map(AsRef::as_ref) == Some(peer),
+        "unexpected peer certificate"
+    );
+    ensure!(state.alpn_protocol() == Some(alpn), "unexpected protocol");
+    Ok(())
+}
+
 async fn handshake(
     tls: impl Future<Output = Result<TlsStream<TcpStream>>>,
     peer: &[u8],
@@ -118,12 +209,7 @@ async fn handshake(
     timeout(Duration::from_secs(10), async {
         let mut stream = tls.await?;
         let (_, state) = stream.get_ref();
-        let leaf = state.peer_certificates().and_then(|chain| chain.first());
-        ensure!(
-            leaf.map(AsRef::as_ref) == Some(peer),
-            "unexpected peer certificate"
-        );
-        ensure!(state.alpn_protocol() == Some(ALPN), "unexpected protocol");
+        check_peer(state, peer, ALPN)?;
         // Wait for both endpoints to finish authentication before accepting user data.
         stream.write_u32(PROTOCOL_VERSION).await?;
         stream.flush().await?;

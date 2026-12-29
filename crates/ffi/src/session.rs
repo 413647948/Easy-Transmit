@@ -29,7 +29,7 @@ pub struct TransferEvent {
 }
 
 impl TransferEvent {
-    fn new(kind: &str, value: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: &str, value: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
             value: value.into(),

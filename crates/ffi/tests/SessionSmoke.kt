@@ -3,7 +3,9 @@ import uniffi.easy_transmit_ffi.*
 import java.io.File
 import java.nio.file.Files
 
-private fun TransferSession.await(kind: String): TransferEvent {
+private fun TransferSession.await(kind: String) = awaitEvent(kind, ::nextEvent)
+
+private fun awaitEvent(kind: String, nextEvent: () -> TransferEvent?): TransferEvent {
     val until = System.nanoTime() + 10_000_000_000L
     while (System.nanoTime() < until) {
         val event = nextEvent()
@@ -22,8 +24,15 @@ private fun TransferSession.await(kind: String): TransferEvent {
 fun main(args: Array<String>) {
     if (args.isNotEmpty()) {
         // A separate Swift process is the listener in the cross-language test.
-        val (phone, macCode, inbox, address) = args
-        TransferSession(phone, macCode, inbox, address, false).use { b ->
+        val (phone, inbox) = args
+        localCertificate(phone)
+        val invitation = readln()
+        val info = parseInvitation(invitation)
+        PairingClient(phone, invitation).use { pairing ->
+            check(awaitEvent("paired", pairing::nextEvent).value == info.certificate)
+        }
+        check(readln() == "ready")
+        TransferSession(phone, info.certificate, inbox, info.address, false).use { b ->
             b.await("connected")
             b.sendText("你好，Swift")
             check(b.await("text").value == "你好，Kotlin")

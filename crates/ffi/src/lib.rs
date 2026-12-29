@@ -3,7 +3,9 @@ use std::{fs, path::Path};
 use base64::prelude::*;
 use easy_transmit_core::Identity;
 
+mod invitation;
 mod session;
+pub use invitation::{PairingClient, PairingHost, PairingInfo, parse_invitation};
 pub use session::{TransferEvent, TransferSession};
 
 uniffi::setup_scaffolding!();
