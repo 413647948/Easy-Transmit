@@ -176,8 +176,12 @@ internal class HotspotModel(app: Application) : AndroidViewModel(app) {
     private fun LocalOnlyHotspotReservation.credentials(): Network? {
         val (ssid, password) = if (Build.VERSION.SDK_INT >= 30) {
             val config = softApConfiguration
-            val name = if (Build.VERSION.SDK_INT >= 33) config.wifiSsid?.utf8Text?.toString()
-                else config.ssid
+            // WifiSsid.getUtf8Text() is hidden. Public APIs are getBytes() and the quoted toString().
+            val name = if (Build.VERSION.SDK_INT >= 33) {
+                config.wifiSsid?.bytes?.decodeToString(throwOnInvalidSequence = true)
+            } else {
+                config.ssid
+            }
             name to config.passphrase
         } else {
             val config = wifiConfiguration ?: return null
