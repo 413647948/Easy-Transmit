@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/core", "crates/ffi", "tools/cli"]
+resolver = "3"
+
+[workspace.dependencies]
+anyhow = "1"
+easy-transmit-core = { path = "crates/core" }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

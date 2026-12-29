@@ -1,0 +1,5 @@
+/target/
+/.easy-transmit/
+/inbox/
+**/identity.key
+.DS_Store

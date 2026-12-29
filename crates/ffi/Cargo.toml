@@ -1,0 +1,19 @@
+[package]
+name = "easy-transmit-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+easy-transmit-core.workspace = true
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
