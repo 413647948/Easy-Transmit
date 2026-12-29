@@ -1,0 +1,202 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct Conversation: View {
+    @ObservedObject var model: TransferModel
+    let inbox: URL
+    @Binding var pairing: Bool
+    @State private var choosingFile = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Circle().fill(statusColor).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.peer?.name ?? "局域网互传").font(.headline)
+                    Text([model.phase.rawValue, model.endpoint].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                Spacer()
+                Button {
+                    NSWorkspace.shared.open(inbox)
+                } label: {
+                    Label("收件箱", systemImage: "tray")
+                }
+            }
+            .padding(18)
+            Divider()
+            if model.messages.isEmpty {
+                welcome.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                history
+            }
+            if let event = model.receiving {
+                TransferRow(event: event)
+            }
+            if let event = model.sending {
+                TransferRow(event: event, cancelling: model.cancelling, cancel: model.cancelFile)
+            }
+            Divider()
+            composer.padding(16)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private var statusColor: Color {
+        if model.connected { return .green }
+        return model.active ? .orange : .gray
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "arrow.left.arrow.right.circle.fill")
+                .font(.system(size: 54))
+                .foregroundStyle(Color.accentColor)
+            if model.peer == nil {
+                Text("在两台设备之间互传").font(.title2.bold())
+                Text("互换配对码并核对指纹，即可发送文字和文件。")
+                    .foregroundStyle(.secondary)
+                Button("添加可信设备…") { pairing = true }
+                    .controlSize(.large)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
+                Text(model.listen ? "本机开始监听后，请在对方设备上输入本机局域网地址。" :
+                        "让对方先开始监听，再从左侧输入对方的地址并连接。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding(24)
+    }
+
+    private var history: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    ForEach(model.messages) { message in
+                        MessageRow(message: message)
+                    }
+                }
+                .padding(20)
+            }
+            .onChange(of: model.messages.last?.id) { id in
+                if let id { proxy.scrollTo(id, anchor: .bottom) }
+            }
+        }
+    }
+
+    private var composer: some View {
+        HStack(spacing: 12) {
+            Button {
+                choosingFile = true
+            } label: {
+                Label("发送文件", systemImage: "paperclip")
+            }
+            .disabled(model.sending != nil)
+            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
+                switch result {
+                case .success(let url): model.sendFile(url)
+                case .failure(let error): model.failure = explanation(error)
+                }
+            }
+            TextField(model.connected ? "输入消息" : "连接后即可发送消息", text: $model.draft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(model.sendText)
+            Button("发送", action: model.sendText)
+                .buttonStyle(.borderedProminent)
+                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .controlSize(.large)
+        .disabled(!model.connected)
+    }
+}
+
+private struct MessageRow: View {
+    let message: Message
+    @State private var expanded = false
+
+    var body: some View {
+        if case let .notice(text) = message.content {
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        } else {
+            HStack {
+                if message.outgoing { Spacer(minLength: 50) }
+                bubble
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(message.outgoing ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 12))
+                if !message.outgoing { Spacer(minLength: 50) }
+            }
+        }
+    }
+
+    @ViewBuilder private var bubble: some View {
+        switch message.content {
+        case .text(let text):
+            VStack(alignment: .leading, spacing: 6) {
+                let preview = text.prefix(2048)
+                Text(verbatim: expanded ? text : String(preview))
+                    .textSelection(.enabled)
+                if preview.endIndex != text.endIndex {
+                    Button(expanded ? "收起" : "展开全文") { expanded.toggle() }
+                        .buttonStyle(.link)
+                }
+            }
+            .contextMenu { Button("拷贝全文") { copyText(text) } }
+        case .file(let url):
+            VStack(alignment: .leading, spacing: 7) {
+                Label(url.lastPathComponent, systemImage: "doc").font(.headline)
+                if message.outgoing {
+                    Text("对方已保存").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        case .notice:
+            EmptyView()
+        }
+    }
+}
+
+private struct TransferRow: View {
+    let event: TransferEvent
+    var cancelling = false
+    var cancel: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text(cancel == nil ? "正在接收文件" : "正在发送 · \(URL(fileURLWithPath: event.value).lastPathComponent)")
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if event.total > 0 {
+                        Text("\(bytes(event.transferred)) / \(bytes(event.total))")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                if event.total > 0 {
+                    ProgressView(value: Double(event.transferred), total: Double(event.total))
+                } else {
+                    ProgressView().progressViewStyle(.linear)
+                }
+            }
+            if let cancel {
+                Button(cancelling ? "取消中…" : "取消", action: cancel).disabled(cancelling)
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+
+    private func bytes(_ value: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file)
+    }
+}
