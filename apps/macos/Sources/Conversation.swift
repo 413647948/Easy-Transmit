@@ -53,11 +53,11 @@ struct Conversation: View {
                     .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
                     .padding(10)
                     .overlay {
-                        Text(model.connected ? "松开即可发送文件" : "连接后才能发送文件")
-                            .font(.headline)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(.regularMaterial, in: Capsule())
+                            Text(model.connected ? "松开即可发送文件" : "松开后加入待发送队列")
+                                .font(.headline)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(.regularMaterial, in: Capsule())
                     }
                     .allowsHitTesting(false)
             }
@@ -117,6 +117,7 @@ struct Conversation: View {
             } else {
                 Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
                 Text(model.connected ? "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" :
+                        model.peer != nil ? "未连接时也可以先拖入文件，连接后会按顺序发送。中断后会自动重连并续传。" :
                         model.listen ? "本机开始监听后，请在手机上发现本机或输入本机局域网地址。" :
                         "让对方先开始监听，再从左侧输入对方的地址并连接。")
                     .foregroundStyle(.secondary)
@@ -160,12 +161,13 @@ struct Conversation: View {
             TextField(model.connected ? "输入消息" : "连接后即可发送消息", text: $model.draft)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(model.sendText)
+                .disabled(!model.connected)
             Button("发送", action: model.sendText)
                 .buttonStyle(.borderedProminent)
-                .disabled(model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!model.connected || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .controlSize(.large)
-        .disabled(!model.connected)
+        .disabled(model.peer == nil)
     }
 }
 

@@ -70,6 +70,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     var closing by mutableStateOf(false)
         private set
+    var recovering by mutableStateOf(false)
+        private set
     val messages = mutableStateListOf<Message>()
     var draft by mutableStateOf("")
     var outgoing by mutableStateOf<Progress?>(null)
@@ -80,6 +82,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private var fileResult: CompletableDeferred<String>? = null
     private val outbound = ArrayDeque<Uri>()
     private var sharedText: String? = null
+    private var abandonSend = false
+    private var sendingCopy: File? = null
     val inbox = mutableStateListOf<String>()
     var exporting by mutableStateOf(false)
         private set
@@ -106,6 +110,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                         messages.addAll(withContext(Dispatchers.IO) {
                             History.load(files.history, peerPrint)
                         })
+                        restoreQueue()
                     }
                 }
             } catch (e: Exception) {
@@ -224,7 +229,12 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 address = target
                 trusted = compact != null
                 if (!trusted) {
-                    withContext(Dispatchers.IO) { History.remove(files.history, previous) }
+                    withContext(Dispatchers.IO) {
+                        History.remove(files.history, previous)
+                        Queue.remove(files.queue, previous)
+                        saveSharedText(files.queue, previous, null)
+                        files.clearOutgoing()
+                    }
                     messages.clear()
                     draft = ""
                     outbound.clear()
@@ -234,6 +244,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                     messages.addAll(withContext(Dispatchers.IO) {
                         History.load(files.history, fingerprint)
                     })
+                    restoreQueue()
                 }
                 notice = null
             } catch (e: Exception) {
@@ -252,22 +263,32 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         if (!trusted || active || busy) return
         address = address.trim().let { if (':' in it || it.isEmpty()) it else "$it:7357" }
         active = true
+        closing = false
+        recovering = false
         notice = null
         viewModelScope.launch {
             // Mac switches from the one-shot pairing endpoint to its transfer listener.
             val retryUntil = if (afterPairing) SystemClock.elapsedRealtime() + 8_000 else 0L
+            var recoveries = 0
+            var resume = false
             try {
                 while (!closing) {
                     val handle = TransferSession(files.identity.path, peerCode, files.inbox.path, address, false)
                     session = handle
                     var retry = false
+                    var established = false
                     try {
                         while (true) {
                             val event = handle.nextEvent()
                             if (event == null) delay(100)
-                            else if (event.kind == "closed") break
-                            else if (event.kind == "error" && !connected && !closing &&
-                                SystemClock.elapsedRealtime() < retryUntil
+                            else if (event.kind == "closed") {
+                                established = established || connected
+                                break
+                            } else if (event.kind == "connected") {
+                                recoveries = 0
+                                receive(event)
+                            } else if (event.kind == "error" && !connected && !closing &&
+                                (resume || SystemClock.elapsedRealtime() < retryUntil)
                             ) {
                                 retry = true
                                 break
@@ -277,9 +298,26 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                         handle.disconnect()
                         handle.close()
                         session = null
+                        connected = false
+                        fileResult?.complete("interrupted")
                     }
-                    if (!retry) break
-                    delay(500)
+                    copyJob?.join()
+                    if (closing) break
+                    if (established) resume = true
+                    if (retry || resume) {
+                        if (resume && recoveries >= 5) {
+                            notice = "连接中断，请重新连接。未完成的文件会在下次连接后续传"
+                            break
+                        }
+                        if (resume) {
+                            recoveries += 1
+                            recovering = true
+                            notice = "连接中断，正在重新连接"
+                            delay(1_000)
+                        } else delay(500)
+                        continue
+                    }
+                    break
                 }
             } catch (e: Exception) {
                 report(e, "无法连接或传输中断，请检查地址后重试")
@@ -289,6 +327,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 active = false
                 connected = false
                 closing = false
+                recovering = false
                 incoming = null
             }
         }
@@ -305,6 +344,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         when (event.kind) {
             "connected" -> {
                 connected = true
+                recovering = false
                 preferences.edit().putString(localCode, "$peerCode\n$address").apply()
                 flushShare()
             }
@@ -348,7 +388,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             notice = "没有可发送的分享内容"
             return
         }
-        if (text.isNotEmpty()) sharedText = text.take(256 * 1024)
+        if (text.isNotEmpty()) {
+            sharedText = text.take(256 * 1024)
+            if (trusted) saveSharedText(files.queue, peerPrint, sharedText)
+        }
         if (!connected) {
             notice = if (trusted) "已收下分享，连接 Mac 后发送" else "已收下分享，配对并连接 Mac 后发送"
         }
@@ -362,6 +405,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 copies.forEach { outbound.addLast(Uri.fromFile(it)) }
+                persistQueue()
             } catch (e: Exception) {
                 report(e, "无法读取分享的文件")
             }
@@ -376,6 +420,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             try {
                 handle.sendText(text)
                 sharedText = null
+                if (trusted) saveSharedText(files.queue, peerPrint, null)
             } catch (e: Exception) {
                 report(e, "分享文字发送失败")
             }
@@ -386,6 +431,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private fun pumpFiles() {
         if (!connected || closing || outgoing != null || copyJob?.isActive == true) return
         val uri = outbound.removeFirstOrNull() ?: return
+        sendingCopy = files.staged(uri)
+        persistQueue()
         sendUri(uri)
     }
 
@@ -405,12 +452,22 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun filePicked(uri: Uri?) {
-        // The picker may outlive a disconnect, a new pairing or even this process.
-        val handle = filePickerSession ?: return
+        // The picker may outlive a disconnect. Copy immediately so the grant can expire.
         filePickerSession = null
-        if (uri == null || handle !== session || !connected || closing) return
-        outbound.addLast(uri)
-        pumpFiles()
+        if (uri == null || !trusted || closing) return
+        viewModelScope.launch {
+            try {
+                val copy = withContext(Dispatchers.IO) {
+                    files.stage(uri, files.newStage())
+                }
+                outbound.addLast(Uri.fromFile(copy))
+                persistQueue()
+                if (!connected) notice = "已加入待发送，连接后发送"
+                pumpFiles()
+            } catch (e: Exception) {
+                report(e, "无法读取所选文件")
+            }
+        }
     }
 
     private fun sendUri(uri: Uri) {
@@ -418,9 +475,12 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         outgoing = Progress("正在准备文件")
         copyJob = viewModelScope.launch {
             var stage: File? = null
+            var file: File? = null
+            var started = false
+            var finished = false
             var cancelled = false
             try {
-                val file = files.staged(uri) ?: withContext(Dispatchers.IO) {
+                file = files.staged(uri) ?: withContext(Dispatchers.IO) {
                     val directory = files.newStage()
                     stage = directory
                     files.stage(uri, directory)
@@ -429,11 +489,21 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 val result = CompletableDeferred<String>()
                 fileResult = result
                 handle.sendFile(file.path)
+                started = true
+                sendingCopy = file
+                persistQueue()
                 outgoing = Progress("等待接收 · ${file.name}")
                 when (result.await()) {
-                    "sent" -> append(Message("已发送 · ${file.name}", true))
-                    "rejected" -> notice = "Mac 已有同名文件，未覆盖"
+                    "sent" -> {
+                        finished = true
+                        append(Message("已发送 · ${file.name}", true))
+                    }
+                    "rejected" -> {
+                        finished = true
+                        notice = "Mac 已有同名文件，未覆盖"
+                    }
                     "cancelled" -> {
+                        finished = true
                         cancelled = true
                         notice = "已取消发送"
                     }
@@ -442,16 +512,43 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 report(e, "文件发送失败，请检查读取权限和剩余空间")
             } finally {
                 fileResult = null
-                withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
+                val keep = started && !finished && !abandonSend
+                if (!keep) {
+                    withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
+                } else if (file != null) {
+                    outbound.addFirst(Uri.fromFile(file))
+                }
+                sendingCopy = null
+                persistQueue()
                 outgoing = null
-                if (cancelled) outbound.clear() else pumpFiles()
+                abandonSend = false
+                if (cancelled) {
+                    outbound.clear()
+                    persistQueue()
+                } else pumpFiles()
             }
         }
     }
 
     fun cancelFile() {
+        abandonSend = true
         outbound.clear()
+        persistQueue()
         if (fileResult == null) copyJob?.cancel() else session?.cancelFile()
+    }
+
+    private fun restoreQueue() {
+        val known = outbound.mapNotNull { files.staged(it)?.path }.toSet()
+        Queue.load(files.queue, peerPrint, files.outgoing)
+            .filter { it.path !in known }
+            .forEach { outbound.addLast(Uri.fromFile(it)) }
+        sharedText = loadSharedText(files.queue, peerPrint) ?: sharedText
+    }
+
+    private fun persistQueue() {
+        if (!trusted || peerPrint.isEmpty()) return
+        val filesToKeep = listOfNotNull(sendingCopy) + outbound.mapNotNull { files.staged(it) }
+        Queue.save(files.queue, peerPrint, filesToKeep.distinctBy { it.path })
     }
 
     fun export(uri: Uri?) {

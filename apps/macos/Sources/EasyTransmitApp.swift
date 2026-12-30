@@ -156,7 +156,7 @@ private struct Sidebar: View {
                 .controlSize(.large)
                 .disabled(model.peer == nil || (model.listen ? model.bindAddress : model.remoteAddress).isEmpty)
             }
-            Text("连接后仅自动接收所选设备的文件。")
+            Text("连接后仅自动接收所选设备的文件。意外断开时会重试，未发完的文件会保留。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

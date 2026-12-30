@@ -19,6 +19,7 @@ struct LocalSetup {
     let identity: URL
     let inbox: URL
     let history: URL
+    let queue: URL
     let device: Device
 
     static func prepare() throws -> LocalSetup {
@@ -29,13 +30,14 @@ struct LocalSetup {
         let identity = root.appendingPathComponent("Identity", isDirectory: true)
         let inbox = root.appendingPathComponent("Inbox", isDirectory: true)
         let history = root.appendingPathComponent("History", isDirectory: true)
-        for directory in [root, inbox, history] {
+        let queue = root.appendingPathComponent("Queue", isDirectory: true)
+        for directory in [root, inbox, history, queue] {
             try files.createDirectory(at: directory, withIntermediateDirectories: true,
                                       attributes: [.posixPermissions: 0o700])
         }
         // Rust owns creation of the identity directory and its private key.
         let code = try localCertificate(identityDir: identity.path)
-        return try LocalSetup(identity: identity, inbox: inbox, history: history,
+        return try LocalSetup(identity: identity, inbox: inbox, history: history, queue: queue,
                               device: Device(name: "本机", certificate: code))
     }
 

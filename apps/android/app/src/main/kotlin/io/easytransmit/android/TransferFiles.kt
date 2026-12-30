@@ -27,18 +27,27 @@ internal class TransferFiles(context: Context) {
     val identity = File(context.noBackupFilesDir, "identity")
     val inbox = File(context.filesDir, "inbox")
     val history = File(context.filesDir, "history")
+    val outgoing = File(context.filesDir, "outgoing")
+    val queue = File(context.filesDir, "queue")
     private val staging = File(context.cacheDir, "outgoing")
     private val resolver = context.contentResolver
 
     fun openInbox(): List<String> {
+        // Cache copies are only for the current process. Durable queue files live in outgoing.
         staging.deleteRecursively()
         check(inbox.isDirectory || inbox.mkdirs())
-        // Rust's tempfile may leave a partial .tmpXXXXXX after process death.
+        check(outgoing.isDirectory || outgoing.mkdirs())
+        // Older builds could leave tempfile names after the process was killed.
         val partial = Regex("""\.tmp[A-Za-z0-9]{6}""")
         return inbox.listFiles().orEmpty()
             .filter { !partial.matches(it.name) && isReceived(it) }
             .sortedByDescending { it.lastModified() }
             .map { it.name }
+    }
+
+    fun clearOutgoing() {
+        outgoing.deleteRecursively()
+        check(outgoing.isDirectory || outgoing.mkdirs())
     }
 
     private fun isReceived(file: File): Boolean =
@@ -61,14 +70,14 @@ internal class TransferFiles(context: Context) {
 
     // The caller owns the directory even if cancellation races with the return from IO.
     fun newStage(): File {
-        check(staging.isDirectory || staging.mkdirs())
-        return Files.createTempDirectory(staging.toPath(), "send-").toFile()
+        check(outgoing.isDirectory || outgoing.mkdirs())
+        return Files.createTempDirectory(outgoing.toPath(), "send-").toFile()
     }
 
     fun staged(uri: Uri): File? {
         if (uri.scheme != ContentResolver.SCHEME_FILE) return null
         val file = File(uri.path ?: return null).canonicalFile
-        val root = staging.canonicalFile
+        val root = outgoing.canonicalFile
         return file.takeIf { it.isFile && it.path.startsWith(root.path + File.separator) }
     }
 

@@ -308,6 +308,7 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
         val status = when {
             model.closing -> "正在断开"
             ready -> "已连接"
+            model.recovering -> "正在重连"
             else -> "连接中"
         }
         Text("$status · ${model.address}", Modifier.weight(1f), color = MaterialTheme.colorScheme.primary)
@@ -340,7 +341,7 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
     model.outgoing?.let { TransferProgress(it, model::cancelFile) }
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        TextButton(onClick = pick, enabled = ready && model.outgoing == null) { Text("文件") }
+        TextButton(onClick = pick, enabled = !model.closing && model.outgoing == null) { Text("文件") }
         OutlinedTextField(value = model.draft, onValueChange = { model.draft = it },
             modifier = Modifier.weight(1f), maxLines = 4, placeholder = { Text("消息") })
         Button(onClick = model::sendText, enabled = ready && model.draft.isNotBlank()) { Text("发送") }
