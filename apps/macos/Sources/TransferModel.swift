@@ -60,6 +60,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private var session: TransferSession?
     private var polling: Task<Void, Never>?
     private var advertisement: NetService?
+    private var advertised = false
     private var failures = 0
     private var connectedAt = Date()
     private var retry: Task<Void, Never>?
@@ -118,7 +119,11 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private func watchNetwork() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let summary = "\(path.status) \(path.availableInterfaces.map(\.name).joined(separator: ","))"
+            var names: [String] = []
+            for interface in path.availableInterfaces where !names.contains(interface.name) {
+                names.append(interface.name)
+            }
+            let summary = "\(path.status) \(names.joined(separator: ","))"
             MainActor.assumeIsolated {
                 Diagnostics.info("network", "path \(summary)")
                 self?.refreshAddresses()
@@ -157,6 +162,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func endPairing() {
+        if pairing { Diagnostics.info("pairing", "sheet closed without pairing") }
         pairing = false
         resume()
     }
@@ -233,7 +239,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func shutdown() {
-        Diagnostics.info("app", "shutting down")
+        if pathMonitor != nil { Diagnostics.info("app", "shutting down") }
         pathMonitor?.cancel()
         pathMonitor = nil
         stop()
@@ -298,8 +304,9 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 failures += 1
                 append(.notice(queuedNotice(error ?? "连接中断，正在等待手机重新连接")))
                 phase = .recovering
-                if failures > 1 { delay = UInt64(min(1 << min(failures - 1, 4), 15)) }
+                if failures > 1 { delay = UInt64(min(1 << min(failures - 1, 2), 4)) }
             } else {
+                failures = 0
                 append(.notice(queuedNotice("手机已断开")))
                 phase = .starting
             }
@@ -328,17 +335,30 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         advertisement = service
         service.delegate = self
         service.publish(options: .noAutoRename)
+        // macOS reports nothing while local network access is denied or undecided.
+        Task { @MainActor [weak self, weak service] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, let service, self.advertisement === service, !self.advertised else { return }
+            Diagnostics.warn("discovery", "bonjour not confirmed after 5s (check local network permission)")
+            self.discoveryUnavailable = true
+        }
     }
 
     private func stopAdvertising() {
         advertisement?.delegate = nil
         advertisement?.stop()
         advertisement = nil
+        advertised = false
         discoveryUnavailable = false
     }
 
     nonisolated func netServiceDidPublish(_ sender: NetService) {
         Diagnostics.info("discovery", "bonjour published")
+        Task { @MainActor [weak self] in
+            guard let self, self.advertisement === sender else { return }
+            self.advertised = true
+            self.discoveryUnavailable = false
+        }
     }
 
     nonisolated func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
