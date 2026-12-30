@@ -5,10 +5,10 @@ import UniformTypeIdentifiers
 struct Conversation: View {
     @ObservedObject var model: TransferModel
     let local: LocalSetup
-    @Binding var pairing: Bool
     @State private var choosingFile = false
     @State private var scanning = false
-    @State private var confirmStop = false
+    @State private var settings = false
+    @State private var pairAfterSettings = false
     @State private var dropping = false
 
     var body: some View {
@@ -16,21 +16,44 @@ struct Conversation: View {
             HStack(spacing: 10) {
                 Circle().fill(statusColor).frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.peer?.name ?? "局域网互传").font(.headline)
-                    Text([model.phase.rawValue, model.endpoint].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    if model.devices.count > 1, let peer = model.peer {
+                        Menu(peer.name) {
+                            ForEach(model.devices) { device in
+                                Button(device.label) { model.select(device) }
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    } else {
+                        Text(model.peer?.name ?? "Easy-Transmit").font(.headline)
+                    }
+                    Text(model.usb ? "\(model.phase.rawValue) · USB" : model.phase.rawValue)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !model.connected && !model.messages.isEmpty {
-                    scanButton
-                }
                 Button {
                     NSWorkspace.shared.open(local.inbox)
                 } label: {
                     Label("收件箱", systemImage: "tray")
                 }
+                Button {
+                    settings = true
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+                .keyboardShortcut(",")
             }
             .padding(18)
+            if let problem = model.problem {
+                HStack {
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.caption).lineLimit(2)
+                    Spacer()
+                    Button("重试", action: model.reconnect)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 10)
+            }
             Divider()
             if model.messages.isEmpty {
                 welcome.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -75,17 +98,23 @@ struct Conversation: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping, perform: acceptDrop)
-        .sheet(isPresented: $scanning, onDismiss: model.resumeStandby) {
-            ScanPairingSheet(local: local, preferUsb: model.usb, confirm: model.listenAfterPairing)
+        .sheet(isPresented: $scanning, onDismiss: model.endPairing) {
+            ScanPairingSheet(local: local, preferUsb: model.usb, port: model.port,
+                             confirm: model.listenAfterPairing)
         }
-        .alert("停止当前连接尝试并扫码配对？", isPresented: $confirmStop) {
-            Button("取消", role: .cancel) {}
-            Button("停止并配对") {
-                guard !model.connected else { return }
-                model.disconnect()
-                scanning = true
+        .sheet(isPresented: $settings, onDismiss: {
+            if pairAfterSettings {
+                pairAfterSettings = false
+                startPairing()
             }
+        }) {
+            SettingsSheet(model: model, local: local) { pairAfterSettings = true }
         }
+    }
+
+    private func startPairing() {
+        model.beginPairing()
+        scanning = true
     }
 
     private var dropHint: String {
@@ -95,10 +124,8 @@ struct Conversation: View {
 
     private var welcomeHint: String {
         if model.connected { return "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" }
-        let how = !model.listen ? "让对方先开始监听，再从左侧输入对方的地址并连接。" :
-            model.usb ? "本机开始监听后，请在手机上点「通过 USB 连接」。" :
-            model.active ? "让 Mac 连上手机热点或同一个 Wi-Fi，在手机上打开 Easy-Transmit 就会自动连接。" :
-            "点左侧「开始监听」，再在手机上打开 Easy-Transmit。"
+        let how = model.usb ? "请在手机的「设置 → 高级设置」里点「通过 USB 连接」。" :
+            "让 Mac 连上手机热点或同一个 Wi-Fi，在手机上打开 Easy-Transmit 就会自动连接。"
         return how + "现在也可以先把文件拖进来排队。"
     }
 
@@ -115,12 +142,7 @@ struct Conversation: View {
     }
 
     private var scanButton: some View {
-        Button {
-            if model.standingBy {
-                model.leaveStandby()
-                scanning = true
-            } else if model.active { confirmStop = true } else { scanning = true }
-        } label: {
+        Button(action: startPairing) {
             Label("扫码配对", systemImage: "qrcode")
         }
         .buttonStyle(.borderedProminent)
@@ -140,15 +162,13 @@ struct Conversation: View {
                 .accessibilityHidden(true)
             if model.peer == nil {
                 Text("在两台设备之间互传").font(.title2.bold())
-                Text("让 Mac 连上手机热点或同一个 Wi-Fi，用手机扫描本机二维码并核对指纹。之后打开两端应用就会自动连接。")
+                Text("让 Mac 连上手机热点或同一个 Wi-Fi，用手机扫描本机二维码，再点「允许」。之后打开两端应用就会自动连接。")
                     .foregroundStyle(.secondary)
                 scanButton
-                Button("手动配对…") { pairing = true }.buttonStyle(.link)
             } else {
                 Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
                 Text(welcomeHint)
                     .foregroundStyle(.secondary)
-                if !model.connected { scanButton }
             }
         }
         .multilineTextAlignment(.center)
@@ -182,7 +202,9 @@ struct Conversation: View {
                           allowsMultipleSelection: true) { result in
                 switch result {
                 case .success(let urls): model.sendFiles(urls)
-                case .failure(let error): model.failure = explanation(error)
+                case .failure(let error):
+                    Diagnostics.warn("transfer", "file importer failed: \(error)")
+                    model.failure = explanation(error)
                 }
             }
             TextField(model.connected ? "输入消息" : "连接后即可发送消息", text: $model.draft)

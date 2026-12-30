@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::prelude::*;
-use easy_transmit_core::{CancellationToken, Identity};
+use easy_transmit_core::{CancellationToken, Identity, diagnostics as log};
 use tokio::{
     net::{TcpListener, TcpStream},
     runtime::Builder,
@@ -111,6 +111,7 @@ impl Attempt {
                     .map_err(anyhow::Error::from).and_then(|rt| rt.block_on(run));
                 cancel.cancel();
                 if let Err(err) = result {
+                    log::warn("pairing", format!("failed: {err:#}"));
                     let _ = tx.send(TransferEvent::new("error", format!("{err:#}")));
                 }
                 let _ = tx.send(TransferEvent::new("closed", ""));
@@ -158,6 +159,7 @@ pub struct PairingHost {
     attempt: Attempt,
     code: Arc<Mutex<Option<Code>>>,
     decision: Arc<Mutex<Option<oneshot::Sender<bool>>>>,
+    name: Arc<Mutex<String>>,
 }
 
 #[uniffi::export]
@@ -173,6 +175,8 @@ impl PairingHost {
         let decision = Arc::new(Mutex::new(None));
         let active = code.clone();
         let answer = decision.clone();
+        let name = Arc::new(Mutex::new(String::new()));
+        let reported = name.clone();
         let attempt = Attempt::start(|tx| async move {
             let identity = Identity::load(Path::new(&identity_dir))?;
             let listener = TcpListener::bind(addr).await.context("无法启动扫码配对")?;
@@ -182,18 +186,25 @@ impl PairingHost {
                 certificate: BASE64_STANDARD.encode(identity.public_certificate()),
                 token,
             });
+            log::info("pairing", format!("hosting on {bound}"));
             tx.send(TransferEvent::new("listening", bound.to_string()))?;
             let pending = loop {
-                let (socket, _) = listener.accept().await?;
-                if let Ok(Ok(pending)) = timeout(
+                let (socket, remote) = listener.accept().await?;
+                match timeout(
                     Duration::from_secs(5),
                     identity.receive_proposal(socket, &token),
                 )
                 .await
                 {
-                    break pending;
+                    Ok(Ok(pending)) => {
+                        log::info("pairing", format!("request from {remote}"));
+                        break pending;
+                    }
+                    Ok(Err(error)) => log::warn("pairing", format!("rejected {remote}: {error:#}")),
+                    Err(_) => log::warn("pairing", format!("request from {remote} timed out")),
                 }
             };
+            *reported.lock().unwrap() = pending.name.clone();
             // Consume the invitation before displaying a decision. No second
             // connection may replace the candidate that the user is reviewing.
             drop(listener);
@@ -203,6 +214,7 @@ impl PairingHost {
             *answer.lock().unwrap() = Some(allow);
             tx.send(TransferEvent::new("request", &certificate))?;
             let approved = wait.await?;
+            log::info("pairing", format!("approved={approved}"));
             pending.respond(approved).await?;
             if approved {
                 tx.send(TransferEvent::new("paired", certificate))?;
@@ -213,7 +225,13 @@ impl PairingHost {
             attempt,
             code,
             decision,
+            name,
         }))
+    }
+
+    /// The name the requesting device gave itself. Available after `request`.
+    pub fn peer_name(&self) -> String {
+        self.name.lock().unwrap().clone()
     }
 
     pub fn invitation(&self, host: String, transfer_port: u16) -> Result<String, TransferError> {
@@ -257,17 +275,31 @@ pub struct PairingClient {
 impl PairingClient {
     #[uniffi::constructor]
     pub fn new(identity_dir: String, invitation: String) -> Result<Arc<Self>, TransferError> {
+        Self::with_name(identity_dir, invitation, String::new())
+    }
+
+    /// `name` is shown to the person approving the request.
+    #[uniffi::constructor]
+    pub fn with_name(
+        identity_dir: String,
+        invitation: String,
+        name: String,
+    ) -> Result<Arc<Self>, TransferError> {
         let invite =
             Invitation::parse(&invitation).map_err(|_| TransferError::new("配对邀请无效"))?;
         let mac = decode_peer(&invite.info.certificate)?;
         let attempt = Attempt::start(|tx| async move {
             let identity = Identity::load(Path::new(&identity_dir))?;
             ensure!(identity.public_certificate() != mac, "不能与自身配对");
+            log::info("pairing", format!("requesting {}", invite.endpoint));
             let socket = timeout(Duration::from_secs(10), TcpStream::connect(invite.endpoint))
                 .await
                 .context("连接超时")?
                 .context("无法连接配对端口，请刷新二维码")?;
-            identity.propose_pair(socket, &mac, &invite.token).await?;
+            identity
+                .propose_pair(socket, &mac, &invite.token, &name)
+                .await?;
+            log::info("pairing", "paired");
             tx.send(TransferEvent::new("paired", invite.info.certificate))?;
             Ok(())
         })?;

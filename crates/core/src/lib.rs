@@ -1,5 +1,6 @@
 //! Easy-Transmit's paired, point-to-point transport.
 
+pub mod diagnostics;
 mod discovery;
 mod file;
 mod pairing;

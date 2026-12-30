@@ -194,3 +194,42 @@ async fn an_empty_search_closes_without_an_error() {
     .unwrap();
     assert_eq!(next(&search, "closed").await.value, "not_found");
 }
+
+#[tokio::test]
+async fn a_new_connection_replaces_a_stale_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mac = path(root, "mac");
+    let phone = path(root, "phone");
+    let mac_code = local_certificate(mac.clone()).unwrap();
+    let phone_code = local_certificate(phone.clone()).unwrap();
+    let server = TransferSession::new(
+        mac,
+        phone_code,
+        path(root, "in"),
+        "127.0.0.1:0".into(),
+        true,
+    )
+    .unwrap();
+    let addr = next(&server, "listening").await.value;
+    let dial = || {
+        TransferSession::new(
+            phone.clone(),
+            mac_code.clone(),
+            path(root, "out"),
+            addr.clone(),
+            false,
+        )
+        .unwrap()
+    };
+    let first = dial();
+    next(&server, "connected").await;
+    next(&first, "connected").await;
+    first.send_text("private words".into()).unwrap();
+    next(&server, "text").await;
+    let _second = dial();
+    assert_eq!(next(&server, "closed").await.value, "interrupted");
+    let lines = easy_transmit_ffi::take_diagnostics();
+    assert!(lines.iter().any(|l| l.message.contains("stale session")));
+    assert!(lines.iter().all(|l| !l.message.contains("private words")));
+}

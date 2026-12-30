@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use easy_transmit_core::UsbTunnel;
+use easy_transmit_core::{UsbTunnel, diagnostics as log};
 
 use crate::TransferError;
 
@@ -16,8 +16,10 @@ pub struct UsbLink {
 impl UsbLink {
     #[uniffi::constructor]
     pub fn new(ports: Vec<u16>) -> Result<Arc<Self>, TransferError> {
-        let tunnel =
-            UsbTunnel::open(None, &ports).map_err(|e| TransferError::new(format!("{e:#}")))?;
+        let tunnel = UsbTunnel::open(None, &ports)
+            .inspect_err(|e| log::warn("usb", format!("cannot open tunnel: {e:#}")))
+            .map_err(|e| TransferError::new(format!("{e:#}")))?;
+        log::info("usb", format!("tunnel open for ports {ports:?}"));
         Ok(Arc::new(Self {
             model: tunnel.device().model.clone(),
             tunnel: Mutex::new(Some(tunnel)),
@@ -30,6 +32,9 @@ impl UsbLink {
 
     pub fn shutdown(&self) {
         let tunnel = self.tunnel.lock().unwrap().take();
+        if tunnel.is_some() {
+            log::info("usb", "tunnel closed");
+        }
         drop(tunnel);
     }
 }

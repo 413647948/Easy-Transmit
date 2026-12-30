@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use easy_transmit_core::{
     CancellationToken, Event, Identity, Network, Outcome, Progress, Search, Sender, Session,
-    check_source, find, is_interruption, respond,
+    check_source, diagnostics as log, find, is_interruption, respond,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -40,6 +40,15 @@ impl TransferEvent {
             total: 0,
         }
     }
+}
+
+static RENAME_DUPLICATES: AtomicBool = AtomicBool::new(false);
+
+/// For apps that move received files out of the inbox: accept a file whose
+/// name is still taken there and store it under a numbered name.
+#[uniffi::export]
+pub fn rename_duplicate_files(enabled: bool) {
+    RENAME_DUPLICATES.store(enabled, Ordering::Relaxed);
 }
 
 enum Command {
@@ -171,6 +180,9 @@ impl TransferSession {
     }
 
     pub fn disconnect(&self) {
+        if self.state.connected.load(Ordering::Acquire) && !self.state.stop.is_cancelled() {
+            log::info("session", "disconnect requested");
+        }
         // An in-flight file is suspended, leaving a resume point on the peer.
         // cancel_file() remains the explicit way to abandon the current transfer.
         self.state.stop.cancel();
@@ -202,19 +214,50 @@ impl TransferSession {
             .spawn(move || {
                 let run = async {
                     let identity = Identity::load(Path::new(&identity_dir))?;
-                    let session = tokio::select! {
-                        _ = state.stop.cancelled() => return Ok(""),
-                        result = establish(&state, identity, peer, route) => result?,
+                    let established = tokio::select! {
+                        _ = state.stop.cancelled() => {
+                            log::info("session", "cancelled before connecting");
+                            return Ok("");
+                        }
+                        result = establish(&state, &identity, &peer, route) => result?,
                     };
-                    let Some(session) = session else {
+                    let Some((session, listener)) = established else {
                         return Ok("not_found");
                     };
-                    match exchange(&state, session, PathBuf::from(inbox), rx).await {
-                        Ok(()) => Ok(""),
-                        Err(_) if state.stop.is_cancelled() => Ok(""),
+                    let started = Instant::now();
+                    // The paired peer only dials again once it has given up on
+                    // this session, so a new connection means this one is stale.
+                    let replaced = async {
+                        match &listener {
+                            Some(listener) => accept(listener, &identity, &peer).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        result = exchange(&state, session, PathBuf::from(inbox), rx) => Some(result),
+                        Ok(_) = replaced => None,
+                    };
+                    let lasted = started.elapsed().as_secs();
+                    match result {
+                        None => {
+                            log::warn("session", format!("peer reconnected after {lasted}s, dropping stale session"));
+                            Ok("interrupted")
+                        }
+                        Some(Ok(())) => {
+                            log::info("session", format!("closed after {lasted}s"));
+                            Ok("")
+                        }
+                        Some(Err(error)) if state.stop.is_cancelled() => {
+                            log::info("session", format!("closed locally after {lasted}s: {error:#}"));
+                            Ok("")
+                        }
                         // The `closed` reason tells the app that retrying makes sense.
-                        Err(error) if is_interruption(&error) => Ok("interrupted"),
-                        Err(error) => Err(error),
+                        Some(Err(error)) if is_interruption(&error) => {
+                            log::warn("session", format!("interrupted after {lasted}s: {error:#}"));
+                            Ok("interrupted")
+                        }
+                        Some(Err(error)) => Err(error),
                     }
                 };
                 let result = Builder::new_current_thread()
@@ -224,6 +267,7 @@ impl TransferSession {
                     .and_then(|runtime| runtime.block_on(run));
                 state.connected.store(false, Ordering::Release);
                 let reason = result.unwrap_or_else(|error| {
+                    log::warn("session", format!("failed: {error:#}"));
                     state.emit(TransferEvent::new("error", format!("{error:#}")));
                     ""
                 });
@@ -265,14 +309,16 @@ async fn bind(address: SocketAddr) -> Result<TcpListener> {
 
 async fn establish(
     state: &State,
-    identity: Identity,
-    peer: Vec<u8>,
+    identity: &Identity,
+    peer: &[u8],
     route: Route,
-) -> Result<Option<Session>> {
+) -> Result<Option<(Session, Option<TcpListener>)>> {
+    let mut kept = None;
     let (session, remote) = match route {
         Route::Listen(address) => {
             let listener = bind(address).await?;
             let bound = listener.local_addr()?;
+            log::info("session", format!("listening on {bound}"));
             state.emit(TransferEvent::new("listening", bound.to_string()));
             let fingerprint = identity.fingerprint();
             let discoverable = bound.is_ipv4() && !bound.ip().is_loopback();
@@ -282,41 +328,51 @@ async fn establish(
                 }
                 std::future::pending::<()>().await
             };
-            let accepting = async {
-                loop {
-                    let (socket, remote) = listener.accept().await?;
-                    // Do not let an unpaired connection terminate the listener.
-                    if let Ok(session) = identity.accept(socket, &peer).await {
-                        return anyhow::Ok((session, remote));
-                    }
-                }
-            };
-            tokio::select! {
-                accepted = accepting => accepted?,
+            let accepted = tokio::select! {
+                accepted = accept(&listener, identity, peer) => accepted?,
                 _ = answering => unreachable!(),
-            }
+            };
+            kept = Some(listener);
+            accepted
         }
         Route::Dial(address) => {
+            log::info("session", format!("dialing {address}"));
             let socket = timeout(Duration::from_secs(10), TcpStream::connect(address))
                 .await
                 .context("连接超时")?
                 .context("无法连接对方设备")?;
             (
                 identity
-                    .connect(socket, &peer)
+                    .connect(socket, peer)
                     .await
                     .context("认证失败，请核对双方配对码")?,
                 address,
             )
         }
-        Route::Find(search) => match find(&identity, &peer, &search).await {
+        Route::Find(search) => match find(identity, peer, &search).await {
             Some((session, remote)) => (session, remote.into()),
             None => return Ok(None),
         },
     };
     state.connected.store(true, Ordering::Release);
+    log::info("session", format!("connected to {remote}"));
     state.emit(TransferEvent::new("connected", remote.to_string()));
-    Ok(Some(session))
+    Ok(Some((session, kept)))
+}
+
+async fn accept(
+    listener: &TcpListener,
+    identity: &Identity,
+    peer: &[u8],
+) -> Result<(Session, SocketAddr)> {
+    loop {
+        let (socket, remote) = listener.accept().await?;
+        // Do not let an unpaired connection terminate the listener.
+        match identity.accept(socket, peer).await {
+            Ok(session) => return Ok((session, remote)),
+            Err(error) => log::warn("session", format!("rejected {remote}: {error:#}")),
+        }
+    }
 }
 
 async fn exchange(
@@ -325,13 +381,44 @@ async fn exchange(
     inbox: PathBuf,
     commands: mpsc::Receiver<Command>,
 ) -> Result<()> {
-    let (sender, receiver) = session.split();
+    let (sender, mut receiver) = session.split();
+    if RENAME_DUPLICATES.load(Ordering::Relaxed) {
+        receiver.rename_duplicates();
+    }
     let mut progress = state.progress("receiving", "");
+    let mut receiving: Option<(Instant, u64)> = None;
     let receive = receiver.run(&inbox, |event| match event {
-        Event::Text(text) => state.emit(TransferEvent::new("text", text)),
-        Event::Receiving(p) => progress(p),
-        Event::Received(path) => state.emit(TransferEvent::new("received", path.to_string_lossy())),
-        Event::Cancelled => state.emit(TransferEvent::new("peer_cancelled", "")),
+        Event::Text(text) => {
+            log::info("transfer", format!("received text ({} bytes)", text.len()));
+            state.emit(TransferEvent::new("text", text));
+        }
+        Event::Receiving(p) => {
+            if receiving.is_none() {
+                receiving = Some((Instant::now(), p.total));
+                log::info(
+                    "transfer",
+                    format!("receiving {} bytes from offset {}", p.total, p.transferred),
+                );
+            }
+            progress(p);
+        }
+        Event::Received(path) => {
+            let (started, total) = receiving.take().unwrap_or((Instant::now(), 0));
+            log::info(
+                "transfer",
+                format!(
+                    "received {} ({total} bytes) in {} ms",
+                    log::kind(&path),
+                    started.elapsed().as_millis()
+                ),
+            );
+            state.emit(TransferEvent::new("received", path.to_string_lossy()));
+        }
+        Event::Cancelled => {
+            receiving = None;
+            log::info("transfer", "peer cancelled incoming file");
+            state.emit(TransferEvent::new("peer_cancelled", ""));
+        }
     });
     tokio::pin!(receive);
     tokio::select! {
@@ -369,14 +456,20 @@ async fn send(
         match command {
             Command::Text(text) => {
                 sender.text(&text).await?;
+                log::info("transfer", format!("sent text ({} bytes)", text.len()));
                 state.emit(TransferEvent::new("sent_text", text));
             }
             Command::File(path, cancel) => {
                 let source = Path::new(&path);
                 // A missing or unusable source only fails this file.
-                let kind = if check_source(source).is_err() {
+                let what = log::kind(source);
+                let started = Instant::now();
+                let kind = if let Err(error) = check_source(source) {
+                    log::warn("transfer", format!("cannot send {what}: {error:#}"));
                     "failed"
                 } else {
+                    let size = std::fs::metadata(source).map_or(0, |m| m.len());
+                    log::info("transfer", format!("sending {what} ({size} bytes)"));
                     let suspend = sender.suspend_handle();
                     let transfer = sender.file(source, &cancel, state.progress("sending", &path));
                     tokio::pin!(transfer);
@@ -387,6 +480,13 @@ async fn send(
                             transfer.await?
                         }
                     };
+                    log::info(
+                        "transfer",
+                        format!(
+                            "{what}: {outcome:?} after {} ms",
+                            started.elapsed().as_millis()
+                        ),
+                    );
                     match outcome {
                         Outcome::Saved => "sent",
                         Outcome::Cancelled => "cancelled",

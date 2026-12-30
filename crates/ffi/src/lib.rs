@@ -7,7 +7,7 @@ mod invitation;
 mod session;
 mod usb;
 pub use invitation::{PairingClient, PairingHost, PairingInfo, parse_invitation};
-pub use session::{TransferEvent, TransferSession};
+pub use session::{TransferEvent, TransferSession, rename_duplicate_files};
 pub use usb::UsbLink;
 
 uniffi::setup_scaffolding!();
@@ -68,6 +68,29 @@ pub fn protocol_version() -> u32 {
 #[uniffi::export]
 pub fn certificate_fingerprint(der: Vec<u8>) -> String {
     easy_transmit_core::certificate_fingerprint(&der)
+}
+
+#[derive(uniffi::Record)]
+pub struct DiagnosticLine {
+    pub time_ms: u64,
+    pub warning: bool,
+    pub area: String,
+    pub message: String,
+}
+
+/// Drain the transport's recent diagnostic lines. They never contain chat
+/// text, file contents or names, keys, or invitation secrets.
+#[uniffi::export]
+pub fn take_diagnostics() -> Vec<DiagnosticLine> {
+    easy_transmit_core::diagnostics::take()
+        .into_iter()
+        .map(|line| DiagnosticLine {
+            time_ms: line.time,
+            warning: line.warning,
+            area: line.area.into(),
+            message: line.message,
+        })
+        .collect()
 }
 
 #[cfg(test)]

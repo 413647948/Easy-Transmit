@@ -67,12 +67,27 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    #[cfg(test)]
     pub async fn offer(inbox: &Path, peer: &str, header: &[u8]) -> Result<Option<Self>> {
+        Self::offer_with(inbox, peer, header, false).await
+    }
+
+    /// With `rename`, an existing file of the same name does not reject the
+    /// offer; the new one gets a numbered name.
+    pub async fn offer_with(
+        inbox: &Path,
+        peer: &str,
+        header: &[u8],
+        rename: bool,
+    ) -> Result<Option<Self>> {
         ensure!(header.len() > 8, "truncated offer");
         let total = u64::from_be_bytes(header[..8].try_into()?);
         let name = std::str::from_utf8(&header[8..])?;
         check_name(name)?;
-        let destination = inbox.join(name);
+        let mut destination = inbox.join(name);
+        if rename && destination.try_exists()? {
+            destination = numbered(inbox, name)?;
+        }
         let dir = inbox.join(PARTIAL_DIR);
         // Scope resume points to the authenticated sender. Hashed names stay
         // short even when the real file name uses all 255 bytes.
@@ -215,6 +230,24 @@ impl Incoming {
     }
 }
 
+fn numbered(inbox: &Path, name: &str) -> Result<PathBuf> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 16 => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut end = stem.len().min(255 - ext.len() - 8);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    for n in 1..10_000 {
+        let path = inbox.join(format!("{} ({n}){ext}", &stem[..end]));
+        if !path.try_exists()? {
+            return Ok(path);
+        }
+    }
+    anyhow::bail!("too many files with the same name")
+}
+
 // A stale session for the same peer may still hold this file for a moment.
 fn lock(file: &fs::File) -> io::Result<()> {
     for _ in 0..60 {
@@ -309,6 +342,20 @@ mod tests {
             assert!(check_name(name).is_err());
         }
         check_name("照片 1.png").unwrap();
+    }
+
+    #[tokio::test]
+    async fn renaming_keeps_the_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), b"old").unwrap();
+        let mut file = Incoming::offer_with(dir.path(), "peer", &header(1, "a.jpg"), true)
+            .await
+            .unwrap()
+            .unwrap();
+        file.chunk(b"x").await.unwrap();
+        let path = file.finish(blake3::hash(b"x").as_bytes()).await.unwrap();
+        assert_eq!(path, dir.path().join("a (1).jpg"));
+        assert_eq!(fs::read(dir.path().join("a.jpg")).unwrap(), b"old");
     }
 
     #[tokio::test]

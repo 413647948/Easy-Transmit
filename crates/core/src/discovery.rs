@@ -19,11 +19,13 @@ use tokio::{
     time::{Instant, sleep, timeout, timeout_at},
 };
 
-use crate::{Identity, Session, certificate_fingerprint};
+use crate::{Identity, Session, certificate_fingerprint, diagnostics as log};
 
 pub const TRANSFER_PORT: u16 = 7357;
 pub const DISCOVERY_PORT: u16 = 7357;
 
+const AREA: &str = "discovery";
+const TIMED_OUT: &str = "timed out";
 const PROBE: &[u8; 4] = b"ETD?";
 const REPLY: &[u8; 4] = b"ETD!";
 const TAG: usize = 8;
@@ -119,13 +121,11 @@ fn parse(bytes: &[u8], magic: &[u8; 4], tag: [u8; TAG]) -> Option<u16> {
 /// Answer probes for this device until the future is dropped. The tag is the
 /// same fingerprint prefix that Bonjour advertises.
 pub async fn respond(fingerprint: &str, port: u16) -> Result<()> {
-    respond_on(
-        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await?,
-        tag(fingerprint),
-        port,
-        is_local,
-    )
-    .await
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))
+        .await
+        .inspect_err(|e| log::warn(AREA, format!("cannot bind UDP {DISCOVERY_PORT}: {e}")))?;
+    log::info(AREA, format!("answering probes on UDP {DISCOVERY_PORT}"));
+    respond_on(socket, tag(fingerprint), port, is_local).await
 }
 
 async fn respond_on(
@@ -136,13 +136,26 @@ async fn respond_on(
 ) -> Result<()> {
     let reply = packet(REPLY, tag, port);
     let mut buffer = [0; 64];
+    let mut last = None;
     loop {
-        let Ok((len, SocketAddr::V4(from))) = socket.recv_from(&mut buffer).await else {
-            sleep(Duration::from_millis(100)).await;
-            continue;
+        let (len, from) = match socket.recv_from(&mut buffer).await {
+            Ok((len, SocketAddr::V4(from))) => (len, from),
+            Ok(_) => continue,
+            Err(error) => {
+                log::warn(AREA, format!("UDP receive failed: {error}"));
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
         };
         if allowed(*from.ip()) && parse(&buffer[..len], PROBE, tag).is_some() {
-            let _ = socket.send_to(&reply, from).await;
+            match socket.send_to(&reply, from).await {
+                Ok(_) if last != Some(*from.ip()) => {
+                    last = Some(*from.ip());
+                    log::info(AREA, format!("answered probe from {from}"));
+                }
+                Ok(_) => {}
+                Err(error) => log::warn(AREA, format!("reply to {from} failed: {error}")),
+            }
             sleep(Duration::from_millis(50)).await;
         }
     }
@@ -152,19 +165,31 @@ async fn probe(targets: &[SocketAddrV4], tag: [u8; TAG], wait: Duration) -> Vec<
     if targets.is_empty() {
         return Vec::new();
     }
-    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
-        return Vec::new();
+    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            log::warn(AREA, format!("cannot open UDP socket: {error}"));
+            return Vec::new();
+        }
     };
-    let _ = socket.set_broadcast(true);
+    if let Err(error) = socket.set_broadcast(true) {
+        log::warn(AREA, format!("cannot enable broadcast: {error}"));
+    }
     let request = packet(PROBE, tag, 0);
     let mut buffer = [0; 64];
     let deadline = Instant::now() + wait;
     let mut resend = Instant::now();
+    let mut first = true;
     while Instant::now() < deadline {
         if Instant::now() >= resend {
             for target in targets {
-                let _ = socket.send_to(&request, target).await;
+                if let Err(error) = socket.send_to(&request, target).await
+                    && first
+                {
+                    log::warn(AREA, format!("probe to {target} failed: {error}"));
+                }
             }
+            first = false;
             resend = Instant::now() + wait / 2;
         }
         match timeout_at(resend.min(deadline), socket.recv_from(&mut buffer)).await {
@@ -173,22 +198,55 @@ async fn probe(targets: &[SocketAddrV4], tag: [u8; TAG], wait: Duration) -> Vec<
                     return vec![SocketAddrV4::new(*from.ip(), port)];
                 }
             }
-            Ok(_) => sleep(Duration::from_millis(20)).await,
+            Ok(result) => {
+                if let Err(error) = result {
+                    log::warn(AREA, format!("UDP receive failed: {error}"));
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
             Err(_) => {}
         }
     }
+    log::info(AREA, format!("no answer to probe {targets:?}"));
     Vec::new()
 }
 
-async fn reach(address: SocketAddrV4, wait: Duration) -> Option<TcpStream> {
-    timeout(wait, TcpStream::connect(address)).await.ok()?.ok()
+async fn reach(address: SocketAddrV4, wait: Duration) -> Result<TcpStream, String> {
+    match timeout(wait, TcpStream::connect(address)).await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(TIMED_OUT.into()),
+    }
 }
 
-async fn authenticate(identity: &Identity, socket: TcpStream, peer: &[u8]) -> Option<Session> {
-    timeout(HANDSHAKE_WAIT, identity.connect(socket, peer))
-        .await
-        .ok()?
-        .ok()
+async fn attempt(
+    identity: &Identity,
+    peer: &[u8],
+    address: SocketAddrV4,
+    socket: Result<TcpStream, String>,
+    via: &str,
+) -> Option<(Session, SocketAddrV4)> {
+    let socket = match socket {
+        Ok(socket) => socket,
+        Err(error) => {
+            log::info(AREA, format!("{via} {address} unreachable: {error}"));
+            return None;
+        }
+    };
+    match timeout(HANDSHAKE_WAIT, identity.connect(socket, peer)).await {
+        Ok(Ok(session)) => {
+            log::info(AREA, format!("found peer at {address} via {via}"));
+            Some((session, address))
+        }
+        Ok(Err(error)) => {
+            log::warn(AREA, format!("{via} {address} handshake failed: {error:#}"));
+            None
+        }
+        Err(_) => {
+            log::warn(AREA, format!("{via} {address} handshake timed out"));
+            None
+        }
+    }
 }
 
 /// Connect to the paired listener if it can be found in one pass.
@@ -215,10 +273,21 @@ pub async fn find(
         .flat_map(Network::neighbours)
         .flat_map(|ip| ports.iter().map(move |&port| SocketAddrV4::new(ip, port)))
         .collect();
-    search_in(identity, peer, &search.known, &targets, &hosts, |ip| {
+    log::info(
+        AREA,
+        format!(
+            "search known={:?} networks={networks:?} sweep={:?}",
+            search.known, search.sweep
+        ),
+    );
+    let found = search_in(identity, peer, &search.known, &targets, &hosts, |ip| {
         networks.iter().any(|n| n.contains(ip))
     })
-    .await
+    .await;
+    if found.is_none() {
+        log::info(AREA, "peer not found");
+    }
+    found
 }
 
 async fn search_in(
@@ -248,41 +317,66 @@ async fn search_in(
         pending.spawn(async move { (address, reach(address, KNOWN_WAIT).await) });
     }
     while let Some(result) = pending.join_next().await {
-        if let Ok((address, Some(socket))) = result
-            && let Some(session) = authenticate(identity, socket, peer).await
+        if let Ok((address, socket)) = result
+            && let Some(found) = attempt(identity, peer, address, socket, "known").await
         {
-            return Some((session, address));
+            return Some(found);
         }
     }
 
     let answers = probing.join_next().await.and_then(Result::ok);
     for address in answers.unwrap_or_default() {
-        if nearby(*address.ip())
-            && tried.insert(address)
-            && let Some(socket) = reach(address, KNOWN_WAIT).await
-            && let Some(session) = authenticate(identity, socket, peer).await
-        {
-            return Some((session, address));
+        if !nearby(*address.ip()) {
+            log::warn(
+                AREA,
+                format!("ignored answer from {address} outside local networks"),
+            );
+        } else if tried.insert(address) {
+            let socket = reach(address, KNOWN_WAIT).await;
+            if let Some(found) = attempt(identity, peer, address, socket, "probe").await {
+                return Some(found);
+            }
         }
     }
 
     let mut queue = hosts.iter().copied().filter(|a| tried.insert(*a));
     let mut sweeping = JoinSet::new();
-    let mut candidates = 0;
+    let (mut candidates, mut scanned, mut timeouts) = (0, 0, 0);
+    let mut sample = None;
     loop {
         while sweeping.len() < SWEEP_BATCH {
             let Some(address) = queue.next() else { break };
+            scanned += 1;
             sweeping.spawn(async move { (address, reach(address, SWEEP_WAIT).await) });
         }
-        let result = sweeping.join_next().await?;
-        if let Ok((address, Some(socket))) = result {
-            if let Some(session) = authenticate(identity, socket, peer).await {
-                return Some((session, address));
+        let Some(result) = sweeping.join_next().await else {
+            if scanned > 0 {
+                log::info(
+                    AREA,
+                    format!(
+                        "swept {scanned} hosts: {candidates} open, {timeouts} timed out, error={}",
+                        sample.as_deref().unwrap_or("none")
+                    ),
+                );
             }
-            candidates += 1;
-            if candidates == MAX_CANDIDATES {
-                return None;
+            return None;
+        };
+        match result {
+            Ok((address, Ok(socket))) => {
+                if let Some(found) = attempt(identity, peer, address, Ok(socket), "sweep").await {
+                    return Some(found);
+                }
+                candidates += 1;
+                if candidates == MAX_CANDIDATES {
+                    log::warn(AREA, "sweep stopped after too many candidates");
+                    return None;
+                }
             }
+            Ok((_, Err(error))) if error == TIMED_OUT => timeouts += 1,
+            Ok((address, Err(error))) => {
+                sample.get_or_insert_with(|| format!("{address}: {error}"));
+            }
+            Err(_) => {}
         }
     }
 }

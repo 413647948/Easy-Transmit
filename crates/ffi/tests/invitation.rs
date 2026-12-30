@@ -117,3 +117,18 @@ async fn cancelled_host_cannot_approve_an_outstanding_request() {
     expect(|| client.next_event(), "error").await;
     expect(|| client.next_event(), "closed").await;
 }
+
+#[tokio::test]
+async fn the_host_learns_the_reported_name() {
+    let devices = Devices::setup().await;
+    let client = PairingClient::with_name(
+        devices.phone.clone(),
+        devices.qr.clone(),
+        " OPPO\n Find X ".into(),
+    )
+    .unwrap();
+    expect(|| devices.host.next_event(), "request").await;
+    assert_eq!(devices.host.peer_name(), "OPPO Find X");
+    devices.host.respond(true);
+    expect(|| client.next_event(), "paired").await;
+}

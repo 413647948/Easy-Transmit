@@ -23,6 +23,9 @@ use crate::{PROTOCOL_VERSION, certificate_fingerprint};
 const DNS_NAME: &str = "easy-transmit.invalid";
 const ALPN: &[u8] = b"easy-transmit";
 const PAIR_ALPN: &[u8] = b"easy-transmit-pair/1";
+/// Adds the proposing device's display name after its certificate.
+const NAMED_PAIR_ALPN: &[u8] = b"easy-transmit-pair/2";
+const MAX_NAME: usize = 64;
 const MAX_CERT: usize = 3072;
 
 pub struct Identity {
@@ -40,6 +43,8 @@ pub struct Session {
 pub struct PendingPair {
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     pub certificate: Vec<u8>,
+    /// Self-reported and unverified. Empty for older peers.
+    pub name: String,
 }
 
 impl PendingPair {
@@ -93,26 +98,34 @@ impl Identity {
 
     /// The phone pins the Mac certificate from the QR before sending the
     /// single-use invitation secret or its public certificate.
+    /// `name` is a display hint for the person approving the request.
     pub async fn propose_pair(
         &self,
         socket: TcpStream,
         mac: &[u8],
         token: &[u8; 32],
+        name: &str,
     ) -> Result<()> {
         let mut config =
             ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
                 .with_protocol_versions(&[&TLS13])?
                 .with_root_certificates(trust(mac)?)
                 .with_no_client_auth();
-        config.alpn_protocols = vec![PAIR_ALPN.to_vec()];
+        config.alpn_protocols = vec![NAMED_PAIR_ALPN.to_vec(), PAIR_ALPN.to_vec()];
         let connector = TlsConnector::from(Arc::new(config));
         let mut stream = connector.connect(DNS_NAME.try_into()?, socket).await?;
         let (_, tls) = stream.get_ref();
-        check_peer(tls, mac, PAIR_ALPN)?;
+        let named = tls.alpn_protocol() == Some(NAMED_PAIR_ALPN);
+        check_peer(tls, mac, if named { NAMED_PAIR_ALPN } else { PAIR_ALPN })?;
         ensure!(self.certificate.len() <= MAX_CERT, "本机证书过长");
         stream.write_all(token).await?;
         stream.write_u16(self.certificate.len() as u16).await?;
         stream.write_all(&self.certificate).await?;
+        if named {
+            let name = clean_name(name);
+            stream.write_u8(name.len() as u8).await?;
+            stream.write_all(name.as_bytes()).await?;
+        }
         stream.flush().await?;
         ensure!(stream.read_u8().await? == 1, "Mac 已拒绝配对");
         stream.write_u8(1).await?;
@@ -130,10 +143,11 @@ impl Identity {
                 .with_protocol_versions(&[&TLS13])?
                 .with_no_client_auth()
                 .with_single_cert(vec![self.certificate.clone()], self.key.clone_key().into())?;
-        config.alpn_protocols = vec![PAIR_ALPN.to_vec()];
+        config.alpn_protocols = vec![NAMED_PAIR_ALPN.to_vec(), PAIR_ALPN.to_vec()];
         let mut stream = TlsAcceptor::from(Arc::new(config)).accept(socket).await?;
+        let named = stream.get_ref().1.alpn_protocol() == Some(NAMED_PAIR_ALPN);
         ensure!(
-            stream.get_ref().1.alpn_protocol() == Some(PAIR_ALPN),
+            named || stream.get_ref().1.alpn_protocol() == Some(PAIR_ALPN),
             "无效协议"
         );
         let mut received = [0; 32];
@@ -145,9 +159,18 @@ impl Identity {
         stream.read_exact(&mut certificate).await?;
         ensure!(certificate != self.public_certificate(), "不能与自身配对");
         Self::validate_peer_certificate(&certificate)?;
+        let mut name = String::new();
+        if named {
+            let len = stream.read_u8().await? as usize;
+            ensure!(len <= MAX_NAME, "设备名称过长");
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await?;
+            name = clean_name(std::str::from_utf8(&bytes)?);
+        }
         Ok(PendingPair {
             stream,
             certificate,
+            name,
         })
     }
 
@@ -189,6 +212,21 @@ impl Identity {
         )
         .await
     }
+}
+
+fn clean_name(name: &str) -> String {
+    let mut clean = String::new();
+    for c in name.trim().chars() {
+        let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+        if c.is_control() || hidden {
+            continue;
+        }
+        if clean.len() + c.len_utf8() > MAX_NAME {
+            break;
+        }
+        clean.push(c);
+    }
+    clean
 }
 
 fn trust(peer: &[u8]) -> Result<RootCertStore> {

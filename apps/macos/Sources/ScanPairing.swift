@@ -26,6 +26,7 @@ struct ScanPairingSheet: View {
 
     let local: LocalSetup
     let preferUsb: Bool
+    let port: UInt16
     let confirm: (Device, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var addresses: [String] = []
@@ -34,7 +35,6 @@ struct ScanPairingSheet: View {
     @State private var usbLink: UsbLink?
     @State private var attempt = UUID()
     @State private var phase = Phase.starting
-    @State private var checked = false
     @State private var remaining = 120
 
     private var codeSide: CGFloat {
@@ -66,18 +66,21 @@ struct ScanPairingSheet: View {
                     .resizable().interpolation(.none)
                     .frame(width: codeSide, height: codeSide)
                     .accessibilityLabel("一次性配对二维码")
-                Fingerprint(device: local.device, centered: true).frame(width: 300)
                 Text(address == Usb.host ? "保持数据线连接，用手机扫码。请勿分享二维码或截图。" :
                         "用同一热点或 Wi-Fi 下的手机扫码。请勿分享二维码或截图。")
                     .foregroundStyle(.secondary)
             case .reviewing(let phone):
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("收到手机配对请求").font(.headline)
-                    Text("请对照手机屏幕，逐一核对双方的完整指纹。不一致请拒绝。")
-                    Fingerprint(device: phone)
-                    Fingerprint(device: local.device)
-                    Toggle("已核对指纹，允许连接后自动接收这台手机的文件", isOn: $checked)
+                VStack(spacing: 14) {
+                    Image(systemName: "iphone")
+                        .font(.system(size: 44))
+                        .foregroundStyle(Color.accentColor)
+                    Text("允许「\(phone.name)」连接这台 Mac？").font(.headline)
+                    Text("如果刚才是你用这部手机扫的码，请点「允许」。之后两台设备会自动连接并互传文件。")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .multilineTextAlignment(.center)
+                .padding(.vertical, 20)
             case .responding:
                 ProgressView("正在回复手机…")
             case .stopped(let reason):
@@ -98,7 +101,7 @@ struct ScanPairingSheet: View {
                 switch phase {
                 case .reviewing(let phone):
                     Button("拒绝", role: .destructive) { respond(nil) }
-                    Button("允许配对") { respond(phone) }
+                    Button("允许") { respond(phone) }
                         .buttonStyle(.borderedProminent)
                         .disabled(!checked)
                 case .scanning, .stopped:
@@ -118,7 +121,7 @@ struct ScanPairingSheet: View {
     }
 
     private func respond(_ device: Device?) {
-        guard case .reviewing = phase, device == nil || checked else { return }
+        guard case .reviewing = phase else { return }
         phase = .responding(device)
         host?.respond(allow: device != nil)
     }
@@ -152,7 +155,6 @@ struct ScanPairingSheet: View {
             }
         }
         let overUsb = address == Usb.host
-        checked = false
         remaining = 120
         let started = ContinuousClock.now
         do {
@@ -161,13 +163,17 @@ struct ScanPairingSheet: View {
             host = current
             // Refresh replaces the host. A cancelled task must not process its
             // queued events as a response to a newer invitation.
-            defer { if host === current { cancel() } }
+            defer {
+                if host === current { cancel() }
+                Diagnostics.drain()
+            }
             var paired: Device?
             while !Task.isCancelled, host === current {
+                Diagnostics.drain()
                 while let event = current.nextEvent() {
                     switch event.kind {
                     case "listening":
-                        let invitation = try current.invitation(host: address, transferPort: TransferModel.transferPort)
+                        let invitation = try current.invitation(host: address, transferPort: overUsb ? TransferModel.transferPort : port)
                         if overUsb, let port = event.value.split(separator: ":").last.flatMap({ UInt16($0) }) {
                             let link = try await Usb.open([port])
                             guard !Task.isCancelled, host === current else {
@@ -182,7 +188,8 @@ struct ScanPairingSheet: View {
                         }
                         phase = .scanning(image)
                     case "request":
-                        let phone = try Device(name: "手机", certificate: event.value)
+                        let name = current.peerName()
+                        let phone = try Device(name: name.isEmpty ? "手机" : name, certificate: event.value)
                         guard case .scanning = phase, phone.id != local.device.id else {
                             phase = .stopped("无效的配对请求。")
                             return
@@ -191,7 +198,7 @@ struct ScanPairingSheet: View {
                     case "paired":
                         guard case .responding(let approved?) = phase,
                               approved.certificate == event.value else {
-                            phase = .stopped("配对结果与已核对的设备不一致。")
+                            phase = .stopped("配对结果与刚才允许的设备不一致。")
                             return
                         }
                         paired = approved
@@ -224,6 +231,7 @@ struct ScanPairingSheet: View {
         } catch is CancellationError {
             return
         } catch {
+            Diagnostics.warn("pairing", "sheet failed: \(explanation(error))")
             phase = .stopped(explanation(error))
         }
     }

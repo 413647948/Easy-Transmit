@@ -74,6 +74,7 @@ pub struct Receiver {
     responses: mpsc::Sender<Reply>,
     body: Vec<u8>,
     peer: String,
+    rename: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -101,6 +102,7 @@ impl Session {
                 responses: tx,
                 body: Vec::new(),
                 peer: self.peer,
+                rename: false,
             },
         )
     }
@@ -216,6 +218,10 @@ impl Sender {
                 let (offset, digest) = reply.body.split_at(8);
                 let offset = u64::from_be_bytes(offset.try_into()?);
                 ensure!(offset > 0 && offset <= total, "invalid resume offset");
+                crate::diagnostics::info(
+                    "transfer",
+                    format!("peer offers resume at {offset}/{total}"),
+                );
                 progress(Progress {
                     transferred: offset,
                     total,
@@ -232,6 +238,7 @@ impl Sender {
                 }
                 if hash.finalize().as_bytes() != digest {
                     // Same name and size but different content: start over.
+                    crate::diagnostics::info("transfer", "resume prefix differs, restarting");
                     self.writer.frame(wire::RESTART, &[]).await?;
                     file.seek(SeekFrom::Start(0)).await?;
                     hash.reset();
@@ -277,6 +284,11 @@ impl Sender {
 }
 
 impl Receiver {
+    /// Give incoming files a numbered name instead of rejecting duplicates.
+    pub fn rename_duplicates(&mut self) {
+        self.rename = true;
+    }
+
     /// Drive this loop continuously. On error, discard both halves of the session.
     /// An unfinished file stays in the inbox's partial directory for resuming.
     pub async fn run(mut self, inbox: &Path, mut on_event: impl FnMut(Event)) -> Result<()> {
@@ -309,7 +321,10 @@ impl Receiver {
             let may_restart = std::mem::take(&mut resumable);
             match op {
                 wire::TEXT => on_event(Event::Text(std::str::from_utf8(&self.body)?.to_owned())),
-                wire::CLOSE if self.body.is_empty() => return Ok(()),
+                wire::CLOSE if self.body.is_empty() => {
+                    crate::diagnostics::info("session", "peer closed the session");
+                    return Ok(());
+                }
                 wire::READY | wire::REJECT | wire::SAVED if self.body.is_empty() => {
                     resumable = may_restart;
                     self.reply(op, Vec::new())?;
@@ -320,7 +335,8 @@ impl Receiver {
                     self.reply(op, self.body.clone())?;
                 }
                 wire::OFFER if incoming.is_none() => {
-                    *incoming = Incoming::offer(inbox, &self.peer, &self.body).await?;
+                    *incoming =
+                        Incoming::offer_with(inbox, &self.peer, &self.body, self.rename).await?;
                     match incoming.as_ref() {
                         Some(file) if file.progress().transferred > 0 => {
                             resumable = true;
@@ -330,7 +346,13 @@ impl Receiver {
                             on_event(Event::Receiving(file.progress()));
                         }
                         Some(_) => self.writer.frame(wire::READY, &[]).await?,
-                        None => self.writer.frame(wire::REJECT, &[]).await?,
+                        None => {
+                            crate::diagnostics::warn(
+                                "transfer",
+                                "rejected incoming file: name exists",
+                            );
+                            self.writer.frame(wire::REJECT, &[]).await?;
+                        }
                     }
                 }
                 wire::RESTART if may_restart && self.body.is_empty() => {
