@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -118,6 +119,7 @@ private fun App(model: TransferModel) {
     var page by rememberSaveable { mutableStateOf(Page.Home) }
     var guide by rememberSaveable { mutableStateOf(false) }
     var chooser by rememberSaveable { mutableStateOf(false) }
+    var cleaning by rememberSaveable { mutableStateOf(false) }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         // The scanned text is only ever parsed as an invitation.
@@ -179,6 +181,12 @@ private fun App(model: TransferModel) {
                     if (model.inbox.isNotEmpty() && !model.saving) {
                         TextButton(onClick = { showInbox = true }) {
                             Text(if (model.exporting) "正在导出…" else "收件箱 · ${model.inbox.size}")
+                        }
+                    }
+                    if (model.trusted) {
+                        IconButton(onClick = { cleaning = true }, enabled = model.messages.isNotEmpty() && !model.saving,
+                            modifier = Modifier.offset(x = 14.dp)) {
+                            Glyph(R.drawable.ic_delete, "清理")
                         }
                     }
                     IconButton(onClick = { page = Page.Settings }, modifier = Modifier.offset(x = 10.dp)) {
@@ -250,6 +258,7 @@ private fun App(model: TransferModel) {
             confirmButton = { TextButton(onClick = { chooser = false }) { Text("取消") } }
         )
     }
+    if (cleaning) CleanupDialog(model) { cleaning = false }
     if (showInbox) {
         AlertDialog(
             onDismissRequest = { showInbox = false },
@@ -274,6 +283,34 @@ private fun App(model: TransferModel) {
             confirmButton = { TextButton(onClick = { showInbox = false }) { Text("完成") } }
         )
     }
+}
+
+@Composable
+private fun CleanupDialog(model: TransferModel, close: () -> Unit) {
+    var deleteFiles by rememberSaveable { mutableStateOf(false) }
+    val count = model.receivedCount
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("清理聊天记录？") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("只清理这部手机上的记录，Mac 上的记录不受影响。" + if (count > 0) "已收到的文件默认保留。" else "")
+                if (count > 0) {
+                    Row(Modifier.fillMaxWidth().toggleable(deleteFiles, role = Role.Checkbox) { deleteFiles = it },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(deleteFiles, onCheckedChange = null, modifier = Modifier.padding(vertical = 10.dp))
+                        Text("同时删除记录中收到的 $count 个文件", Modifier.padding(start = 10.dp))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { model.clearHistory(deleteFiles && count > 0); close() }) {
+                Text("清理", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("取消") } }
+    )
 }
 
 @Composable

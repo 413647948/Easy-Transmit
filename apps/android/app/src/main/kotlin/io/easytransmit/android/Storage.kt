@@ -201,6 +201,23 @@ internal object Storage {
         return Saved(stored, place, uri.toString(), mime)
     }
 
+    /** Delete a file this app saved. Returns false when it could not be removed. */
+    fun remove(context: Context, saved: String): Boolean = try {
+        val uri = Uri.parse(saved)
+        if (uri.scheme == "file") {
+            val file = File(uri.path.orEmpty())
+            file.parentFile?.name == folderName && (!file.exists() || file.delete()).also {
+                if (it) MediaScannerConnection.scanFile(context, arrayOf(file.path), null, null)
+            }
+        } else {
+            context.contentResolver.delete(uri, null, null)
+            true
+        }
+    } catch (e: Exception) {
+        Diagnostics.warn("storage", "cannot delete saved file", e)
+        false
+    }
+
     private fun reserve(dir: File, name: String): File {
         val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
         for (n in 0 until 10_000) {

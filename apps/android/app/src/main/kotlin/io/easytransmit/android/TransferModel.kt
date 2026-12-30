@@ -771,11 +771,41 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         persistHistory()
     }
 
+    // One writer keeps snapshots in order, so a cleared history stays cleared.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val historyWriter = Dispatchers.IO.limitedParallelism(1)
+
     private fun persistHistory() {
         if (trusted && peerPrint.isNotEmpty()) {
             val snapshot = messages.toList()
             val peer = peerPrint
-            viewModelScope.launch(Dispatchers.IO) { History.save(files.history, peer, snapshot) }
+            viewModelScope.launch(historyWriter) {
+                if (snapshot.isEmpty()) History.remove(files.history, peer)
+                else History.save(files.history, peer, snapshot)
+            }
+        }
+    }
+
+    /** Received files named in the conversation. */
+    val receivedCount get() = messages.count { it.saved != null || (it.file != null && it.file in inbox) }
+
+    fun clearHistory(deleteFiles: Boolean) {
+        if (busy) return
+        val cleared = messages.toList()
+        Diagnostics.info("app", "cleared ${cleared.size} records deleteFiles=$deleteFiles")
+        messages.clear()
+        persistHistory()
+        if (!deleteFiles) return
+        viewModelScope.launch {
+            val failed = saveLock.withLock {
+                val pending = cleared.mapNotNull { it.file }.filter { it in inbox }
+                inbox.removeAll(pending)
+                withContext(Dispatchers.IO) {
+                    pending.count { name -> !runCatching { files.pending(name).delete() }.getOrDefault(false) } +
+                        cleared.mapNotNull { it.saved }.count { !Storage.remove(context, it) }
+                }
+            }
+            if (failed > 0) notice = "有 $failed 个文件无法删除，请在相册或文件管理中处理"
         }
     }
 
