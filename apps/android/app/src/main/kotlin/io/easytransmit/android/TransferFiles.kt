@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -23,7 +24,7 @@ internal fun safeName(name: String?): String {
     return name
 }
 
-internal class TransferFiles(context: Context) {
+internal class TransferFiles(private val context: Context) {
     val identity = File(context.noBackupFilesDir, "identity")
     val inbox = File(context.filesDir, "inbox")
     val history = File(context.filesDir, "history")
@@ -50,9 +51,26 @@ internal class TransferFiles(context: Context) {
         outgoing.listFiles().orEmpty().filter { it.name !in kept }.forEach { it.deleteRecursively() }
     }
 
+    /** Only private copies are deleted. Files sent in place belong to the user. */
     fun discard(file: File) {
-        file.parentFile?.deleteRecursively()
+        val stage = file.parentFile ?: return
+        if (stage.parentFile?.canonicalFile == outgoing.canonicalFile) stage.deleteRecursively()
     }
+
+    /** Whether a file in shared storage can be sent without copying it. */
+    fun sendableInPlace(file: File): Boolean {
+        val roots = Storage.roots(context).map { it.canonicalPath + "/" }
+        return Storage.canBrowse(context) && file.isFile && file.canRead() &&
+            safeName(file.name) == file.name && roots.any { file.canonicalPath.startsWith(it) }
+    }
+
+    fun copy(file: File, directory: File): File {
+        val target = File(directory, safeName(file.name))
+        check(target.canonicalFile.parentFile == directory.canonicalFile)
+        return file.copyTo(target)
+    }
+
+    fun pending(name: String): File = File(inbox, name).also { require(isReceived(it)) }
 
     private fun isReceived(file: File): Boolean =
         file.parentFile == inbox && Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)
@@ -85,7 +103,13 @@ internal class TransferFiles(context: Context) {
             val index = it.getColumnIndex(column)
             if (index >= 0 && it.moveToFirst()) it.getString(index) else null
         }
-        val file = File(directory, safeName(displayName))
+        var name = safeName(displayName)
+        if ('.' !in name) {
+            // Some galleries omit the extension; the Mac and the gallery rely on it.
+            runCatching { resolver.getType(uri)?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) } }
+                .getOrNull()?.let { name = safeName("$name.$it") }
+        }
+        val file = File(directory, name)
         require(file.canonicalFile.parentFile == directory.canonicalFile)
         check(file.createNewFile())
         checkNotNull(resolver.openInputStream(uri)).use { input ->
@@ -95,7 +119,7 @@ internal class TransferFiles(context: Context) {
     }
 }
 
-private suspend fun InputStream.streamInto(output: OutputStream) {
+internal suspend fun InputStream.streamInto(output: OutputStream) {
     val buffer = ByteArray(128 * 1024)
     while (true) {
         currentCoroutineContext().ensureActive()

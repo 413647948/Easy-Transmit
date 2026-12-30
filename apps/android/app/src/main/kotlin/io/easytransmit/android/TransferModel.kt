@@ -1,5 +1,6 @@
 package io.easytransmit.android
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -21,7 +22,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.easy_transmit_ffi.PairingClient
@@ -31,13 +35,22 @@ import uniffi.easy_transmit_ffi.TransferSession
 import uniffi.easy_transmit_ffi.localCertificate
 import uniffi.easy_transmit_ffi.parseInvitation
 import uniffi.easy_transmit_ffi.peerFingerprint
+import uniffi.easy_transmit_ffi.renameDuplicateFiles
 
-internal data class Message(val text: String, val mine: Boolean, val file: String? = null)
+/** `file` names a copy still in the private inbox; `saved` is where it was published. */
+internal data class Message(val text: String, val mine: Boolean, val file: String? = null, val saved: String? = null)
 internal data class Progress(val title: String, val done: ULong = 0u, val total: ULong = 0u)
 
 // The Mac maps this loopback port through `adb reverse` over the USB cable.
 internal const val usbAddress = "127.0.0.1:7357"
 private const val maxRecoveries = 6
+internal const val maxPicked = 100
+
+internal fun deviceName(): String {
+    val maker = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.uppercase() }
+    val model = Build.MODEL.orEmpty()
+    return if (model.startsWith(maker, ignoreCase = true)) model else "$maker $model".trim()
+}
 private const val shareNotice = "已收下分享，连接 Mac 后发送"
 
 internal fun isLoopback(address: String) = address.trim().startsWith("127.0.0.1:")
@@ -50,6 +63,9 @@ internal class ScannedMac(
 internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private val files = TransferFiles(app)
     private val preferences by lazy { app.getSharedPreferences("devices", Context.MODE_PRIVATE) }
+    // Kept apart from `devices`, which is cleared whenever trust changes.
+    private val settings = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val context: Context get() = getApplication()
     var localCode by mutableStateOf("")
         private set
     var localPrint by mutableStateOf("")
@@ -69,6 +85,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private var attempt: TransferSession? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var browsed = emptyList<String>()
+    private var loggedEmpty = false
     var peerCode by mutableStateOf("")
         private set
     var peerPrint by mutableStateOf("")
@@ -81,6 +98,21 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     var scannedMac by mutableStateOf<ScannedMac?>(null)
         private set
+    /** A scanned invitation held until the local network permission is granted. */
+    private var held: ScannedMac? = null
+    var awaitingLan by mutableStateOf(false)
+        private set
+    var cameraDenied by mutableStateOf(false)
+        private set
+    var cameraAllowed by mutableStateOf(granted(app, Manifest.permission.CAMERA))
+        private set
+    var canBrowse by mutableStateOf(Storage.canBrowse(app))
+        private set
+    var canSave by mutableStateOf(Storage.canSave(app))
+        private set
+    var saving by mutableStateOf(false)
+        private set
+    private val saveLock = Mutex()
     private var pairingJob by mutableStateOf<Job?>(null)
     val waitingForMac get() = pairingJob != null
 
@@ -118,10 +150,19 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     var exportName: String? = null
 
     init {
+        Diagnostics.start(app)
+        logPermissions()
+        viewModelScope.launch {
+            while (true) {
+                delay(1_000)
+                Diagnostics.drain()
+            }
+        }
         viewModelScope.launch {
             try {
                 val (code, fingerprint, received) = withContext(Dispatchers.IO) {
                     val code = localCertificate(files.identity.path)
+                    renameDuplicateFiles(true)
                     Triple(code, peerFingerprint(code), files.openInbox())
                 }
                 inbox.addAll(received)
@@ -141,9 +182,11 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 restoreQueue()
+                Diagnostics.info("app", "ready paired=$trusted queued=${outbound.size} pending=${inbox.size}")
             } catch (e: Exception) {
                 report(e, "初始化失败，请检查可用空间后重启应用")
-            } catch (_: LinkageError) {
+            } catch (e: LinkageError) {
+                Diagnostics.warn("app", "cannot load transport", e)
                 notice = "无法加载传输组件，请检查安装包与设备架构"
             } finally {
                 busy = false
@@ -151,37 +194,48 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 if (!trusted && notice == shareNotice) notice = "已收下分享，配对并连接 Mac 后发送"
                 flushShare()
                 resumeSearch()
+                publishPending()
             }
         }
     }
 
     private val canPair get() = !busy && !trusted && !active && localCode.isNotEmpty()
 
+    // The QR code pins the Mac's certificate and carries a one-time secret,
+    // so the request goes out at once and the Mac's owner approves it.
     fun reviewInvitation(text: String) {
         if (!canPair || scannedMac != null) return
-        try {
+        val mac = try {
             val info = parseInvitation(text)
             val fingerprint = peerFingerprint(info.certificate)
             if (fingerprint == localPrint) {
                 notice = "不能与本机配对"
                 return
             }
-            notice = null
-            scannedMac = ScannedMac(text, info.certificate, fingerprint, info.address)
+            ScannedMac(text, info.certificate, fingerprint, info.address)
         } catch (e: Exception) {
             report(e, "无效的配对邀请，请重新扫描 Mac 上的二维码")
+            return
         }
+        Diagnostics.info("pairing", "scanned invitation for ${mac.address}")
+        notice = null
+        if (!isLoopback(mac.address) && !lanPermitted(context)) {
+            held = mac
+            awaitingLan = true
+            return
+        }
+        requestPairing(mac)
     }
 
-    fun requestPairing(confirmed: ScannedMac) {
-        // A permission result must still belong to the exact scan the user approved.
-        if (!canPair || confirmed !== scannedMac || waitingForMac) return
+    private fun requestPairing(confirmed: ScannedMac) {
+        if (!canPair || waitingForMac) return
+        scannedMac = confirmed
         notice = null
         viewModelScope.launch {
             pairingJob = coroutineContext.job
             try {
                 val result = withTimeoutOrNull(120_000) {
-                    PairingClient(files.identity.path, confirmed.invitation).use { client ->
+                    PairingClient.withName(files.identity.path, confirmed.invitation, deviceName()).use { client ->
                         try {
                             var event = client.nextEvent()
                             while (event == null) {
@@ -191,13 +245,14 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                             event
                         } finally {
                             client.cancel()
+                            Diagnostics.drain()
                         }
                     }
                 }
                 when {
                     result == null -> notice = "配对超时，请重新生成二维码"
                     result.kind == "error" -> notice = safeDetail(result.value, "配对失败，请重新扫码")
-                    result.kind != "paired" -> notice = "配对已结束，未信任设备"
+                    result.kind != "paired" -> notice = "配对已结束"
                     result.value != confirmed.certificate -> notice = "Mac 证书不一致，已取消配对"
                     else -> saveTrust(result.value, confirmed.fingerprint, confirmed.address, autoConnect = true)
                 }
@@ -211,15 +266,61 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelPairing() {
+        Diagnostics.info("pairing", "cancelled on phone")
+        held = null
+        awaitingLan = false
         pairingJob?.cancel()
         scannedMac = null
     }
 
-    fun changeCode(code: String) {
-        if (!canPair || scannedMac != null) return
-        validateCode(code)
+    fun cameraResult(allowed: Boolean) {
+        cameraDenied = !allowed
+        cameraAllowed = allowed
+        if (allowed) Diagnostics.info("permission", "camera granted") else Diagnostics.warn("permission", "camera denied")
     }
 
+    /** True the first time only, so a refusal is never followed by repeated prompts. */
+    fun firstAsk(what: String): Boolean {
+        if (asked(what)) return false
+        settings.edit().putBoolean("asked.$what", true).apply()
+        return true
+    }
+
+    fun asked(what: String) = settings.getBoolean("asked.$what", false)
+
+    fun permissionResult(what: String, allowed: Boolean) {
+        if (allowed) Diagnostics.info("permission", "$what granted") else Diagnostics.warn("permission", "$what denied")
+        refreshPermissions()
+    }
+
+    private fun logPermissions() = Diagnostics.info("permission",
+        "lan=${lanPermitted(context)} camera=${granted(context, Manifest.permission.CAMERA)} " +
+            "allFiles=${Storage.canBrowse(context)} save=${Storage.canSave(context)}")
+
+    fun refreshPermissions() {
+        val lan = lanPermitted(context)
+        val browse = Storage.canBrowse(context)
+        val save = Storage.canSave(context)
+        val camera = granted(context, Manifest.permission.CAMERA)
+        if (lan != lanAllowed || browse != canBrowse || save != canSave || (camera && cameraDenied)) logPermissions()
+        lanAllowed = lan
+        canBrowse = browse
+        cameraAllowed = camera
+        if (camera) cameraDenied = false
+        val regained = save && !canSave
+        canSave = save
+        if (regained) publishPending()
+        if (lan) {
+            held?.let {
+                held = null
+                awaitingLan = false
+                requestPairing(it)
+            }
+            resumeSearch()
+        }
+    }
+
+    // Devices paired by earlier versions, including by code, keep working.
     private fun validateCode(code: String) {
         peerPrint = ""
         peerCode = code.filterNot { it.isWhitespace() }.take(4097)
@@ -227,24 +328,23 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         if (peerCode.isEmpty()) return
         try {
             val fingerprint = peerFingerprint(peerCode)
-            if (fingerprint == localPrint) notice = "这是本机的配对码，请粘贴 Mac 的配对码"
-            else peerPrint = fingerprint
+            if (fingerprint != localPrint) peerPrint = fingerprint
         } catch (e: Exception) {
-            report(e, "请粘贴完整的 Mac 配对码")
+            report(e, "无法读取已保存的设备，请重新扫码配对")
         }
     }
 
-    // The dialog passes the exact fingerprint that the user just confirmed.
-    fun setTrust(confirmed: String?) {
-        if (busy || active || scannedMac != null || localCode.isEmpty()) return
-        if (confirmed == null) {
-            if (trusted) {
-                stopSearch()
-                browsed = emptyList()
-                saveTrust(null, "", "")
+    fun forget() {
+        if (busy || !trusted || localCode.isEmpty()) return
+        Diagnostics.info("app", "forgot device ${peerPrint.take(8)}")
+        stopSearch()
+        browsed = emptyList()
+        viewModelScope.launch {
+            if (active) {
+                disconnect()
+                while (active) delay(50)
             }
-        } else if (!trusted && peerPrint.isNotEmpty() && confirmed == peerPrint) {
-            saveTrust(peerCode, confirmed, address)
+            saveTrust(null, "", "")
         }
     }
 
@@ -294,20 +394,43 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun connect() = startSession(afterPairing = false)
+    fun connect() = switchTo(usb = isLoopback(address))
 
-    fun connectUsb() = startSession(afterPairing = false, usb = true)
+    fun connectUsb() = switchTo(usb = true)
+
+    private fun switchTo(usb: Boolean) {
+        if (!active) return startSession(afterPairing = false, usb = usb)
+        closing = true
+        session?.disconnect()
+        viewModelScope.launch {
+            while (active) delay(50)
+            startSession(afterPairing = false, usb = usb)
+        }
+    }
 
     fun setForeground(visible: Boolean) {
         foreground = visible
-        lanAllowed = lanPermitted(getApplication())
+        Diagnostics.info("app", if (visible) "foreground" else "background")
         if (visible) {
+            refreshPermissions()
             resumeSearch()
             wake.trySend(Unit)
         } else stopSearch()
     }
 
     fun reconnect() {
+        Diagnostics.info("app", "reconnect requested")
+        if (active) {
+            val again = overUsb
+            closing = true
+            session?.disconnect()
+            viewModelScope.launch {
+                while (active) delay(50)
+                paused = false
+                if (again) connectUsb() else resumeSearch()
+            }
+            return
+        }
         paused = false
         notice = null
         lanAllowed = lanPermitted(getApplication())
@@ -339,6 +462,12 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 while (true) {
                     val current = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
                     networks = current
+                    if (current != seen || (misses == 0 && current.isEmpty() && !loggedEmpty)) {
+                        loggedEmpty = current.isEmpty()
+                        Diagnostics.info("network", "networks: " +
+                            current.joinToString { it.cidr + if (it.shared) " (hotspot)" else "" }.ifEmpty { "none" } +
+                            " | interfaces: " + withContext(Dispatchers.IO) { describeInterfaces(context) })
+                    }
                     if (current != seen) {
                         seen = current
                         misses = 0
@@ -350,6 +479,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                         if (browser?.isActive != true && browsed.isEmpty() && current.any { !it.shared }) {
                             browser = launch {
                                 browsed = browseMac(getApplication(), peer)
+                                if (browsed.isNotEmpty()) Diagnostics.info("discovery", "nsd found $browsed")
                                 if (browsed.isNotEmpty()) wake.trySend(Unit)
                             }
                         }
@@ -373,6 +503,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                             throw e
                         }
                         attempt = null
+                        Diagnostics.drain()
                         if (first.kind == "connected") {
                             address = first.value
                             search = null
@@ -447,6 +578,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
         overUsb = usb
         active = true
+        if (found == null) Diagnostics.info("app", "connecting to $target usb=$usb afterPairing=$afterPairing")
         if (found == null) notice = null
         viewModelScope.launch {
             // Mac switches from the one-shot pairing endpoint to its transfer listener.
@@ -516,10 +648,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (!recoveringNow) {
                         if (error != null) {
-                            notice = if (overUsb && connectedAt == 0L) "无法通过 USB 连接，请确认数据线已连接，且 Mac 已在 USB 模式下开始监听"
+                            notice = if (overUsb && connectedAt == 0L) "无法通过 USB 连接，请确认数据线已连接，且 Mac 已在高级设置中打开 USB 连接"
                             else safeDetail(error, "传输中断，请检查网络和剩余空间")
-                            // Do not loop on a fault that ended an established session.
-                            if (connectedAt != 0L) paused = true
+                            // Slow down on a fault that ended an established session.
+                            if (connectedAt != 0L) rest = 10_000L
                         }
                         break
                     }
@@ -535,6 +667,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 report(e, "无法连接或传输中断，请检查地址后重试")
             } finally {
+                Diagnostics.drain()
                 adopted?.first?.run { disconnect(); close() }
                 active = false
                 connected = false
@@ -548,6 +681,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnect() {
         if (!active) return
+        Diagnostics.info("app", "disconnect requested")
         paused = true
         closing = true
         if (recovering) notice = null
@@ -592,6 +726,41 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 val name = files.receivedName(event.value)
                 inbox.add(0, name)
                 append(Message("已收到 · ${safeName(name)}", false, name))
+                publishPending()
+            }
+        }
+    }
+
+    /** Move received files out of private storage. Failures stay in the inbox. */
+    fun publishPending() {
+        canSave = Storage.canSave(context)
+        if (!canSave || inbox.isEmpty()) return
+        viewModelScope.launch {
+            saveLock.withLock {
+                saving = true
+                try {
+                    for (name in inbox.toList().asReversed()) {
+                        val saved = try {
+                            // Finish a started copy so that it is neither lost nor saved twice.
+                            withContext(Dispatchers.IO + NonCancellable) {
+                                val file = files.pending(name)
+                                Storage.publish(context, file).also { file.delete() }
+                            }
+                        } catch (e: Exception) {
+                            report(e, "无法自动保存文件，已留在收件箱")
+                            continue
+                        }
+                        Diagnostics.info("storage", "saved ${Diagnostics.kind(name)} to ${saved.place}")
+                        inbox.remove(name)
+                        val index = messages.indexOfFirst { it.file == name }
+                        if (index >= 0) {
+                            messages[index] = Message("已存入${saved.place} · ${saved.name}", false, saved = saved.uri)
+                            persistHistory()
+                        }
+                    }
+                } finally {
+                    saving = false
+                }
             }
         }
     }
@@ -599,6 +768,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private fun append(message: Message) {
         messages.add(0, message)
         if (messages.size > History.limit) messages.removeAt(messages.lastIndex)
+        persistHistory()
+    }
+
+    private fun persistHistory() {
         if (trusted && peerPrint.isNotEmpty()) {
             val snapshot = messages.toList()
             val peer = peerPrint
@@ -612,6 +785,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         val uris = shareUris(intent)
+        Diagnostics.info("transfer", "share received: ${uris.size} files, text=${text.isNotEmpty()}")
         if (text.isEmpty() && uris.isEmpty()) {
             notice = "没有可发送的分享内容"
             return
@@ -625,7 +799,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             if (paused) reconnect() else wake.trySend(Unit)
         }
         // Copy now. A share grant may expire before the user finishes pairing or connecting.
-        enqueue(uris.take(20), "无法读取分享的文件")
+        enqueue(uris.take(maxPicked), "无法读取分享的文件")
         flushShare()
     }
 
@@ -723,8 +897,75 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         val peer = filePickerPeer ?: return
         filePickerPeer = null
         if (uris.isEmpty() || !trusted || peer != peerPrint) return
-        enqueue(uris.distinct().take(20), "无法读取所选文件，请检查读取权限和剩余空间")
+        Diagnostics.info("transfer", "system picker returned ${uris.size} files")
+        if (uris.size > maxPicked) notice = "一次最多发送 $maxPicked 个文件，已添加前 $maxPicked 个"
+        enqueue(uris.distinct().take(maxPicked), "无法读取所选文件，请检查读取权限和剩余空间")
         if (paused) reconnect() else wake.trySend(Unit)
+    }
+
+    /** Files chosen in the in-app browser are sent straight from storage. */
+    fun filesChosen(paths: List<String>) {
+        if (paths.isEmpty() || !trusted) return
+        Diagnostics.info("transfer", "browser returned ${paths.size} files")
+        val chosen = paths.distinct().take(maxPicked).map(::File)
+        val previous = copyJobs.lastOrNull()
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                previous?.join()
+                for (file in chosen) {
+                    if (file in outbound) continue
+                    try {
+                        val ready = withContext(Dispatchers.IO) {
+                            if (files.sendableInPlace(file)) file
+                            else {
+                                check(file.isFile && file.canRead()) { "file is missing or unreadable" }
+                                val stage = files.newStage()
+                                try {
+                                    files.copy(file, stage)
+                                } catch (e: Exception) {
+                                    stage.deleteRecursively()
+                                    throw e
+                                }
+                            }
+                        }
+                        outbound.add(ready)
+                        persistQueue()
+                        pumpFiles()
+                    } catch (e: Exception) {
+                        report(e, "无法读取所选文件，请确认文件还在")
+                    }
+                }
+            } finally {
+                copyJobs.remove(coroutineContext.job)
+                preparing = copyJobs.isNotEmpty()
+            }
+        }
+        copyJobs.add(job)
+        job.start()
+        if (paused) reconnect() else wake.trySend(Unit)
+    }
+
+    fun exportDiagnostics(uri: Uri?) {
+        if (uri == null) return
+        val summary = Diagnostics.header(context) + "\n" +
+            "paired=$trusted active=$active connected=$connected searching=$searching paused=$paused usb=$overUsb " +
+            "address=$address networks=${networks.joinToString { it.cidr + if (it.shared) "(hotspot)" else "" }} " +
+            "local=${localPrint.take(8)} peer=${peerPrint.take(8)} queued=${outbound.size} " +
+            "lan=${lanPermitted(context)} camera=${granted(context, Manifest.permission.CAMERA)} " +
+            "allFiles=${Storage.canBrowse(context)}"
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val interfaces = describeInterfaces(context)
+                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use {
+                        Diagnostics.export(it, "$summary\ninterfaces=$interfaces")
+                    }
+                }
+                notice = "诊断日志已导出"
+            } catch (e: Exception) {
+                report(e, "导出日志失败，请换个位置重试")
+            }
+        }
     }
 
     override fun onCleared() {
@@ -757,7 +998,9 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private suspend fun restoreQueue() {
         val peer = if (trusted) peerPrint else ""
         val (saved, text) = withContext(Dispatchers.IO) {
-            val saved = Queue.load(files.queue, peer, files.outgoing)
+            val saved = Queue.load(files.queue, peer, files.outgoing) {
+                runCatching { files.sendableInPlace(it) }.getOrDefault(false)
+            }
             files.pruneOutgoing(saved)
             saved to Queue.loadText(files.queue, peer)
         }
@@ -791,6 +1034,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     private fun report(e: Exception, fallback: String) {
         if (e is CancellationException) throw e
+        Diagnostics.warn("app", fallback, e)
         notice = if (e is TransferException.Failed) safeDetail(e.detail, fallback) else fallback
     }
 

@@ -1,21 +1,19 @@
 package io.easytransmit.android
 
-import android.Manifest
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.app.DownloadManager
+import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import android.os.Bundle
+import android.provider.Settings
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
-import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
-import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -27,8 +25,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -37,17 +33,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.ScanContract
@@ -88,6 +79,12 @@ class MainActivity : ComponentActivity() {
         model.setForeground(true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Covers permissions changed in a dialog or a split screen.
+        model.refreshPermissions()
+    }
+
     override fun onStop() {
         super.onStop()
         model.setForeground(false)
@@ -108,26 +105,78 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class Page { Home, Settings, Browser }
+
 @Composable
 private fun App(model: TransferModel) {
-    val open = rememberLauncherForActivityResult(OpenMultipleDocuments(), model::filePicked)
     val save = rememberLauncherForActivityResult(CreateDocument("application/octet-stream"), model::export)
     val export: (String) -> Unit = { name ->
         model.exportName = name
         save.launch(safeName(name))
     }
     var showInbox by rememberSaveable { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf(Page.Home) }
+    var guide by rememberSaveable { mutableStateOf(false) }
+    var chooser by rememberSaveable { mutableStateOf(false) }
+
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        // The scanned text is only ever parsed as an invitation.
+        if (result.originalIntent?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true) {
+            model.cameraResult(false)
+        } else result.contents?.let(model::reviewInvitation)
+    }
+    val permissions = rememberPermissions(model,
+        onCamera = {
+            if (page == Page.Home && !model.trusted) {
+                Diagnostics.info("pairing", "scanner opened")
+                scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    .setPrompt("扫描 Mac 上的 Easy-Transmit 配对二维码")
+                    .setOrientationLocked(false).setBeepEnabled(false)
+                    .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false))
+            }
+        },
+        onStorage = { allowed ->
+            if (page == Page.Home && (model.trusted || model.busy)) {
+                chooser = !allowed
+                if (allowed) page = Page.Browser
+            }
+        })
+    val pickers = rememberSystemPickers(model)
+    val pick = {
+        model.refreshPermissions()
+        when {
+            model.canBrowse -> page = Page.Browser
+            model.firstAsk("storage") -> guide = true
+            else -> chooser = true
+        }
+    }
+
+    // Ask for the local network once, as soon as it is needed.
+    val needsLan = !model.lanAllowed && (model.awaitingLan || model.trusted)
+    LaunchedEffect(needsLan) {
+        if (needsLan && !model.asked("lan")) permissions.lan()
+    }
+    LaunchedEffect(page, model.busy, model.trusted, model.canBrowse) {
+        if (page == Page.Browser && !model.busy && (!model.trusted || !model.canBrowse)) page = Page.Home
+    }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.safeDrawingPadding().imePadding().wrapContentWidth()
                 .widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 16.dp)
         ) {
-            Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Easy-Transmit", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TextButton(onClick = { showInbox = true }) {
-                    Text(if (model.exporting) "正在导出…" else "收件箱 · ${model.inbox.size}")
+            if (page == Page.Home) {
+                Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Easy-Transmit", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (model.inbox.isNotEmpty() && !model.saving) {
+                        TextButton(onClick = { showInbox = true }) {
+                            Text(if (model.exporting) "正在导出…" else "收件箱 · ${model.inbox.size}")
+                        }
+                    }
+                    IconButton(onClick = { page = Page.Settings }, modifier = Modifier.offset(x = 10.dp)) {
+                        Glyph(R.drawable.ic_settings, "设置")
+                    }
                 }
             }
             model.notice?.let { message ->
@@ -142,25 +191,64 @@ private fun App(model: TransferModel) {
                     }
                 }
             }
-            val review = model.scannedMac
-            val pick = {
-                model.beginFilePick()
-                open.launch(arrayOf("*/*"))
-            }
             when {
                 model.busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                model.active || model.trusted -> Conversation(model, pick, export)
-                review != null -> ReviewPairing(model, review)
-                model.localCode.isNotEmpty() -> Pairing(model)
+                page == Page.Settings -> SettingsPage(model, permissions) { page = Page.Home }
+                page == Page.Browser -> if (model.trusted && model.canBrowse) FileBrowser(
+                    close = { page = Page.Home },
+                    send = { model.filesChosen(it); page = Page.Home },
+                    system = { chooser = true })
+                model.active || model.trusted -> Conversation(model, permissions, pick, export)
+                model.scannedMac != null || model.awaitingLan -> WaitingForMac(model, permissions)
+                model.localCode.isNotEmpty() -> Pairing(model, permissions)
             }
         }
+    }
+    if (guide) {
+        AlertDialog(
+            onDismissRequest = { guide = false; chooser = true },
+            title = { Text(if (Build.VERSION.SDK_INT >= 30) "开启「所有文件访问权限」" else "允许访问文件") },
+            text = {
+                Text("开启后可以在应用内浏览手机里的全部文件，支持搜索和多选。应用只会读取你选中发送的文件。" +
+                    if (Build.VERSION.SDK_INT >= 30) "\n\n在接下来的页面打开开关，返回后会自动继续。" else "")
+            },
+            confirmButton = {
+                Button(onClick = { guide = false; permissions.storage() }) { Text("去开启") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    Diagnostics.info("permission", "storage guide skipped")
+                    guide = false
+                    chooser = true
+                }) { Text("暂不开启") }
+            }
+        )
+    }
+    if (chooser) {
+        AlertDialog(
+            onDismissRequest = { chooser = false },
+            title = { Text("选择文件") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilledTonalButton(onClick = { chooser = false; page = Page.Home; pickers.media() },
+                        modifier = Modifier.fillMaxWidth()) { Text("系统相册") }
+                    FilledTonalButton(onClick = { chooser = false; page = Page.Home; pickers.files() },
+                        modifier = Modifier.fillMaxWidth()) { Text("系统文件") }
+                    Hint("两种方式都支持多选。")
+                    if (!model.canBrowse) {
+                        Banner("文件显示不全？开启文件访问权限后可在应用内浏览。", "去设置", permissions.storage)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { chooser = false }) { Text("取消") } }
+        )
     }
     if (showInbox) {
         AlertDialog(
             onDismissRequest = { showInbox = false },
             title = { Text("收件箱") },
             text = {
-                if (model.inbox.isEmpty()) Text("收到的文件会保存在这里，可选择导出到系统。")
+                if (model.inbox.isEmpty()) Text("没有待保存的文件。")
                 else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
                     items(model.inbox) { name ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -173,192 +261,62 @@ private fun App(model: TransferModel) {
                     }
                 }
             },
+            dismissButton = if (model.canSave && model.inbox.isNotEmpty()) {
+                { TextButton(onClick = { model.publishPending(); showInbox = false }) { Text("重新保存") } }
+            } else null,
             confirmButton = { TextButton(onClick = { showInbox = false }) { Text("完成") } }
         )
     }
 }
 
 @Composable
-private fun Glyph(id: Int, label: String?, size: Dp = 20.dp, tint: Color = LocalContentColor.current) {
-    Icon(painterResource(id), label, Modifier.size(size), tint = tint)
+private fun ColumnScope.Centered(content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally, content = content)
 }
 
 @Composable
-private fun Hint(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier, style = MaterialTheme.typography.bodyMedium,
+private fun Emblem() {
+    Box(Modifier.size(72.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+        contentAlignment = Alignment.Center) {
+        Glyph(R.drawable.ic_laptop, null, 34.dp, MaterialTheme.colorScheme.onPrimaryContainer)
+    }
+}
+
+@Composable
+private fun CenteredHint(text: String) {
+    Text(text, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-private fun Card(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
-    }
-}
-
-// A low, softly filled input. Material's outlined fields are much taller.
-@Composable
-private fun Field(
-    value: String, onChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier,
-    maxLines: Int = 1, enabled: Boolean = true, keyboard: KeyboardType = KeyboardType.Text,
-    fill: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    trailing: (@Composable () -> Unit)? = null
-) {
-    val colors = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface)
-    BasicTextField(
-        value = value, onValueChange = onChange, modifier = modifier, enabled = enabled,
-        textStyle = style, singleLine = maxLines == 1, maxLines = maxLines,
-        cursorBrush = SolidColor(colors.primary),
-        keyboardOptions = KeyboardOptions(keyboardType = keyboard),
-        decorationBox = { inner ->
-            Row(
-                Modifier.background(fill, RoundedCornerShape(20.dp))
-                    .heightIn(min = 40.dp).padding(start = 16.dp, end = if (trailing == null) 16.dp else 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.weight(1f).padding(vertical = 10.dp)) {
-                    if (value.isEmpty()) Text(placeholder, style = style, color = colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    inner()
-                }
-                trailing?.invoke()
-            }
-        }
-    )
-}
-
-@Composable
-private fun AddressField(
-    model: TransferModel, fill: Color = MaterialTheme.colorScheme.surfaceContainerHigh
-) {
-    Field(model.address, { model.address = it.take(80) }, "Mac 地址，如 192.168.43.20",
-        Modifier.widthIn(max = 320.dp).fillMaxWidth(), keyboard = KeyboardType.Uri, fill = fill)
-}
-
-@Composable
-private fun ScanButton(model: TransferModel) {
-    // CaptureActivity requests CAMERA on launch and never dispatches a scanned URI.
-    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        if (result.originalIntent?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true) {
-            model.notice = "未获相机权限，可展开下方的手动配对"
-        } else result.contents?.let(model::reviewInvitation)
-    }
-    Button(onClick = {
-        scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            .setPrompt("扫描 Mac 上的 Easy-Transmit 配对二维码")
-            .setOrientationLocked(false).setBeepEnabled(false)
-            .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false))
-    }) { Text("扫描 Mac 配对二维码") }
-}
-
-@Composable
-private fun NetworkButton(
-    model: TransferModel, label: String, enabled: Boolean = true, local: Boolean = false, action: () -> Unit
-) {
-    val context = LocalContext.current
-    val permission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
-        if (granted) action() else model.notice = "需要局域网权限才能连接 Mac，请在系统设置中允许"
-    }
-    Button(onClick = {
-        // A USB tunnel ends on the loopback interface and needs no LAN access.
-        if (!local && Build.VERSION.SDK_INT >= 37 && !lanPermitted(context)) {
-            permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-        } else action()
-    }, enabled = enabled) { Text(label) }
-}
-
-@Composable
-private fun ReviewPairing(model: TransferModel, mac: ScannedMac) {
+private fun ColumnScope.WaitingForMac(model: TransferModel, permissions: Permissions) {
     BackHandler(onBack = model::cancelPairing)
-    Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        if (model.waitingForMac) {
-            Text("等待 Mac 确认", style = MaterialTheme.typography.headlineSmall)
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text("请在 Mac 上逐字核对以下本机指纹，一致后才允许配对。")
-            Text("本机指纹", fontWeight = FontWeight.Bold)
-            Fingerprint(model.localPrint)
+    Centered {
+        Emblem()
+        if (model.awaitingLan) {
+            Text("需要局域网权限", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            CenteredHint("允许访问附近的设备后，会自动继续配对。")
+            Button(onClick = permissions.lan) { Text("去设置") }
         } else {
-            Text("核对 Mac 指纹", style = MaterialTheme.typography.headlineSmall)
-            Text("请与 Mac 屏幕上的本机指纹逐字核对。双方确认后将自动连接并接收文件。")
-            val usb = isLoopback(mac.address)
-            Text(if (usb) "Mac · USB 数据线" else "Mac · ${mac.address}", fontWeight = FontWeight.Bold)
-            Fingerprint(mac.fingerprint)
-            NetworkButton(model, "一致，发送配对请求", local = usb) { model.requestPairing(mac) }
+            Text("请在 Mac 上点「允许」", style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+            CenteredHint("配对请求已发送，这台手机显示为「${deviceName()}」。")
+            LinearProgressIndicator(Modifier.width(160.dp))
         }
-        OutlinedButton(onClick = model::cancelPairing) {
-            Text("取消配对")
-        }
+        TextButton(onClick = model::cancelPairing) { Text("取消配对") }
     }
 }
 
 @Composable
-private fun Pairing(model: TransferModel) {
-    val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    var verifying by remember { mutableStateOf<String?>(null) }
-    var manual by rememberSaveable { mutableStateOf(model.peerCode.isNotEmpty()) }
-    Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
+private fun ColumnScope.Pairing(model: TransferModel, permissions: Permissions) {
+    Centered {
+        Emblem()
         Text("与 Mac 配对", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Card {
-            Hint("让 Mac 连上这部手机的个人热点，或让两台设备连同一个 Wi-Fi。然后在 Mac 上打开 Easy-Transmit，点「扫码配对」。")
-            ScanButton(model)
-        }
-        TextButton(onClick = { manual = !manual }) { Text(if (manual) "收起手动配对" else "无法扫码？手动配对") }
-        if (manual) Card {
-            Hint("双方交换配对码，逐字核对指纹后再信任。")
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("本机指纹", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                TextButton(onClick = {
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("Easy-Transmit", model.localCode))
-                    model.notice = "已复制本机配对码，请在 Mac 上粘贴"
-                }) { Text("复制本机配对码") }
-            }
-            Fingerprint(model.localPrint)
-            Field(model.peerCode, model::changeCode, "Mac 配对码", Modifier.fillMaxWidth(), maxLines = 3) {
-                TextButton(onClick = {
-                    val text = clipboard?.primaryClip?.getItemAt(0)?.text
-                    if (text.isNullOrBlank()) model.notice = "剪贴板中没有配对码"
-                    else model.changeCode(text.toString())
-                }) { Text("粘贴") }
-            }
-            AddressField(model)
-            Button(onClick = { verifying = model.peerPrint }, enabled = model.peerPrint.isNotEmpty()) {
-                Text("核对 Mac 指纹")
-            }
-        }
-    }
-    verifying?.let { fingerprint ->
-        AlertDialog(
-            onDismissRequest = { verifying = null },
-            title = { Text("核对 Mac 指纹") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("请与 Mac 屏幕上的本机指纹逐字核对。")
-                    Fingerprint(fingerprint)
-                    Text("仅在完全一致时信任。连接后会自动接收这台 Mac 的文件。")
-                }
-            },
-            confirmButton = {
-                Button(onClick = { model.setTrust(fingerprint); verifying = null }) { Text("一致，信任此设备") }
-            },
-            dismissButton = { TextButton(onClick = { verifying = null }) { Text("取消") } }
-        )
-    }
-}
-
-@Composable
-private fun Fingerprint(value: String) {
-    SelectionContainer {
-        Text(value.chunked(8).joinToString(" "), fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall)
+        CenteredHint("让 Mac 连上这部手机的个人热点，或让两台设备连同一个 Wi-Fi。然后在 Mac 上打开 Easy-Transmit，点「扫码配对」，再扫描二维码。")
+        if (model.cameraDenied) Banner("扫码需要相机权限", "去设置", permissions.camera)
+        else Button(onClick = permissions.camera) { Text("扫描 Mac 配对二维码") }
     }
 }
 
@@ -367,10 +325,6 @@ private fun ConnectionBar(model: TransferModel) {
     val ready = model.connected && !model.closing
     val onHotspot = model.networks.any { it.shared && it.contains(model.address) }
     val hotspot = model.networks.any { it.shared }
-    var menu by remember { mutableStateOf(false) }
-    var manual by rememberSaveable { mutableStateOf(false) }
-    var details by rememberSaveable { mutableStateOf(false) }
-    var forgetting by rememberSaveable { mutableStateOf(false) }
     val status = when {
         model.closing -> "正在断开"
         ready -> if (model.overUsb) "已通过 USB 连接" else "已连接"
@@ -390,7 +344,7 @@ private fun ConnectionBar(model: TransferModel) {
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column {
-            Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
+            Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(36.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
                     contentAlignment = Alignment.Center) {
@@ -406,82 +360,17 @@ private fun ConnectionBar(model: TransferModel) {
                             overflow = TextOverflow.Ellipsis)
                     }
                 }
-                when {
-                    model.active -> TextButton(onClick = model::disconnect, enabled = !model.closing) { Text("断开") }
-                    !model.lanAllowed -> NetworkButton(model, "允许", action = model::reconnect)
-                    model.paused -> TextButton(onClick = model::reconnect) { Text("连接") }
-                }
-                Box {
-                    IconButton(onClick = { menu = true }) { Glyph(R.drawable.ic_more, "更多") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        if (!model.active) {
-                            DropdownMenuItem(text = { Text("手动输入地址") }, onClick = { menu = false; manual = true })
-                            DropdownMenuItem(text = { Text("通过 USB 连接") }, onClick = { menu = false; model.connectUsb() })
-                        }
-                        DropdownMenuItem(text = { Text("设备信息") }, onClick = { menu = false; details = true })
-                        if (!model.active) {
-                            DropdownMenuItem(
-                                text = { Text("忘记此设备", color = MaterialTheme.colorScheme.error) },
-                                onClick = { menu = false; forgetting = true })
-                        }
-                    }
-                }
+                if (model.paused && !model.active) TextButton(onClick = model::reconnect) { Text("重试") }
             }
             if (model.active && !ready) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
-    }
-    if (manual && !model.active) {
-        AlertDialog(
-            onDismissRequest = { manual = false },
-            title = { Text("手动输入地址") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Hint("填写 Mac 窗口左侧显示的地址，默认端口为 7357。")
-                    AddressField(model, MaterialTheme.colorScheme.surfaceContainer)
-                }
-            },
-            confirmButton = {
-                NetworkButton(model, "连接 Mac", model.address.isNotBlank()) {
-                    manual = false
-                    model.connect()
-                }
-            },
-            dismissButton = { TextButton(onClick = { manual = false }) { Text("取消") } }
-        )
-    }
-    if (details) {
-        AlertDialog(
-            onDismissRequest = { details = false },
-            title = { Text("设备信息") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (model.address.isNotBlank()) Text("Mac 地址：${model.address}")
-                    Text("Mac 指纹", fontWeight = FontWeight.Bold)
-                    Fingerprint(model.peerPrint)
-                    Text("本机指纹", fontWeight = FontWeight.Bold)
-                    Fingerprint(model.localPrint)
-                }
-            },
-            confirmButton = { TextButton(onClick = { details = false }) { Text("完成") } }
-        )
-    }
-    if (forgetting && !model.active) {
-        AlertDialog(
-            onDismissRequest = { forgetting = false },
-            title = { Text("忘记这台 Mac？") },
-            text = { Text("下次连接需要重新配对，待发送的文件会被清除。已收到的文件会保留。") },
-            confirmButton = {
-                TextButton(onClick = { model.setTrust(null); forgetting = false }) { Text("忘记") }
-            },
-            dismissButton = { TextButton(onClick = { forgetting = false }) { Text("取消") } }
-        )
     }
 }
 
 private fun waitingHint(model: TransferModel) = when {
     model.active -> "正在连接 Mac…"
     !model.lanAllowed -> "允许访问局域网后，会自动连接你的 Mac。"
-    model.paused -> "点「连接」或选择文件，即可重新连接。"
+    model.paused -> "自动连接已暂停，点「重试」继续。"
     model.networks.isEmpty() -> "打开手机的个人热点并让 Mac 连上，或让两台设备连同一个 Wi-Fi。"
     else -> "在 Mac 上打开 Easy-Transmit，就会自动连接。"
 }
@@ -497,8 +386,34 @@ private fun HotspotSettings() {
     }) { Text("打开热点设置") }
 }
 
+private fun openSaved(context: Context, model: TransferModel, message: Message) {
+    val uri = Uri.parse(message.saved ?: return)
+    try {
+        val intent = if (uri.scheme == "file") Intent(DownloadManager.ACTION_VIEW_DOWNLOADS) else {
+            val ext = message.text.substringAfterLast('.', "").lowercase()
+            val type = context.contentResolver.getType(uri)
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(intent)
+    } catch (e: RuntimeException) {
+        Diagnostics.warn("storage", "cannot open saved file", e)
+        model.notice = "无法打开这个文件，它可能已被移动，或手机上没有能打开它的应用"
+    }
+}
+
 @Composable
-private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, export: (String) -> Unit) {
+private fun FileAction(label: String, enabled: Boolean = true, action: () -> Unit) {
+    Text(label, Modifier.clickable(enabled = enabled, role = Role.Button, onClick = action)
+        .padding(top = 8.dp, bottom = 2.dp),
+        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+}
+
+@Composable
+private fun ColumnScope.Conversation(
+    model: TransferModel, permissions: Permissions, pick: () -> Unit, export: (String) -> Unit
+) {
+    val context = LocalContext.current
     val ready = model.connected && !model.closing
     val offline = !model.active && !model.paused && model.lanAllowed && model.networks.isEmpty()
     val view = LocalView.current
@@ -508,13 +423,19 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
         onDispose { view.keepScreenOn = false }
     }
     ConnectionBar(model)
+    if (!model.lanAllowed && !model.active) {
+        Spacer(Modifier.height(8.dp))
+        Banner("连接 Mac 需要局域网权限", "去设置", permissions.lan)
+    }
+    if (!model.canSave && model.inbox.isNotEmpty()) {
+        Spacer(Modifier.height(8.dp))
+        Banner("允许存储权限后，收到的文件会自动存入相册和下载", "去设置", permissions.storage)
+    }
     if (model.messages.isEmpty()) {
         Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(if (ready) "可以互发消息和文件了" else waitingHint(model),
-                style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            CenteredHint(if (ready) "可以互发消息和文件了" else waitingHint(model))
             if (offline) HotspotSettings()
             FilledTonalButton(onClick = pick, enabled = !model.closing) {
                 Glyph(R.drawable.ic_attach, null, 18.dp)
@@ -525,7 +446,7 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     } else {
-        if (!ready && !model.active) {
+        if (!ready && !model.active && model.lanAllowed) {
             Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(waitingHint(model), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -541,10 +462,11 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
                         Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
                             SelectionContainer { Text(message.text, style = MaterialTheme.typography.bodyMedium) }
                             message.file?.let { file ->
-                                Text("导出到系统", Modifier.clickable(enabled = !model.exporting, role = Role.Button) { export(file) }
-                                    .padding(top = 8.dp, bottom = 2.dp),
-                                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                if (model.saving) Text("正在保存…", Modifier.padding(top = 4.dp),
+                                    style = MaterialTheme.typography.bodySmall)
+                                else if (file in model.inbox) FileAction("导出到系统", !model.exporting) { export(file) }
                             }
+                            if (message.saved != null) FileAction("打开") { openSaved(context, model, message) }
                         }
                     }
                 }

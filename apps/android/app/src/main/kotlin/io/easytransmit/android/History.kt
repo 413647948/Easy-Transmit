@@ -24,6 +24,7 @@ internal object History {
         messages.take(limit).forEach { message ->
             rows.put(JSONObject().put("text", message.text).put("mine", message.mine).apply {
                 message.file?.let { put("file", it) }
+                message.saved?.let { put("saved", it) }
             })
         }
         try {
@@ -50,6 +51,7 @@ internal object History {
         val text = row.optString("text")
         if (text.isEmpty() || text.length > 256 * 1024) return null
         val name = row.optString("file").takeIf { it.isNotEmpty() && safeName(it) == it }
-        return Message(text, row.optBoolean("mine"), name)
+        val saved = row.optString("saved").takeIf { it.startsWith("content://") || it.startsWith("file://") }
+        return Message(text, row.optBoolean("mine"), name, saved)
     }
 }

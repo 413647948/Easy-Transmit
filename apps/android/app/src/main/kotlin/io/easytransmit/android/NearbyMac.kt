@@ -90,6 +90,19 @@ internal fun localNetworks(context: Context): List<LocalNetwork> {
     }.distinct().sortedByDescending { it.shared }
 }
 
+/** Every interface that is up, for diagnosing networks that were not recognised. */
+@Suppress("DEPRECATION")
+internal fun describeInterfaces(context: Context): String = runCatching {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+    val upstream = manager?.allNetworks.orEmpty().mapNotNull { manager?.getLinkProperties(it)?.interfaceName }
+    NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().filter { it.isUp && !it.isLoopback }
+        .joinToString("; ") { link ->
+            val v4 = link.interfaceAddresses.filter { it.address is Inet4Address }
+                .joinToString(",") { "${it.address.hostAddress}/${it.networkPrefixLength}" }
+            "${link.name}[${v4.ifEmpty { "-" }}]${if (link.name in upstream) "*" else ""}"
+        }
+}.getOrElse { "unavailable: ${Diagnostics.describe(it)}" }
+
 /** Look for the paired Mac through system service discovery, which covers ordinary Wi-Fi. */
 internal suspend fun browseMac(context: Context, fingerprint: String): List<String> {
     val prefix = fingerprint.take(16).lowercase()
@@ -109,7 +122,8 @@ private class MacSearch(private val nsd: NsdManager, prefix: String) : NsdManage
     suspend fun search(): List<String> {
         try {
             nsd.discoverServices("_easytransmit._tcp.", NsdManager.PROTOCOL_DNS_SD, this)
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            Diagnostics.warn("discovery", "nsd unavailable", e)
             return emptyList()
         }
         try {
@@ -169,6 +183,7 @@ private class MacSearch(private val nsd: NsdManager, prefix: String) : NsdManage
         }
 
         override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+            Diagnostics.warn("discovery", "nsd failed to resolve: $errorCode")
             main.post {
                 resolving = false
                 resolveNext()
@@ -181,6 +196,7 @@ private class MacSearch(private val nsd: NsdManager, prefix: String) : NsdManage
     }
 
     override fun onStartDiscoveryFailed(type: String, errorCode: Int) {
+        Diagnostics.warn("discovery", "nsd failed to start: $errorCode")
         result.complete(emptyList())
     }
 

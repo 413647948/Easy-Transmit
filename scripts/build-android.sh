@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-debug}"
 case "$mode" in
-  debug|release) ;;
-  *) echo "用法：$0 [debug|release]" >&2; exit 2 ;;
+  debug|preview|release) ;;
+  *) echo "用法：$0 [debug|preview|release]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="$PWD/target"
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -41,10 +41,21 @@ if [[ $mode == debug ]]; then
   exit 0
 fi
 
-rm -f app/build/outputs/apk/release/*.apk
-./gradlew :app:assembleRelease
-outputs=app/build/outputs/apk/release
-if [[ ! -f $outputs/app-release.apk ]]; then
+outputs=app/build/outputs/apk/$mode
+apk="$outputs/app-$mode.apk"
+suffix=
+rm -f "$outputs"/*.apk
+if [[ $mode == preview ]]; then
+  if [[ -n ${EASY_TRANSMIT_REQUIRE_SIGNING:-} && -z ${EASY_TRANSMIT_KEYSTORE:-} && ! -f keystore.properties ]]; then
+    echo "缺少签名配置，见 apps/android/README.md。" >&2
+    exit 1
+  fi
+  ./gradlew :app:assemblePreview
+  suffix=-debug
+else
+  ./gradlew :app:assembleRelease
+fi
+if [[ ! -f $apk ]]; then
   echo "已生成未签名的发布包 apps/android/$outputs/app-release-unsigned.apk" >&2
   echo "安装前需要签名，见 apps/android/README.md。" >&2
   if [[ -n ${EASY_TRANSMIT_REQUIRE_SIGNING:-} ]]; then exit 1; fi
@@ -53,11 +64,11 @@ fi
 
 apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
 : "${apksigner:?找不到 apksigner，请安装 Android SDK build-tools}"
-"$apksigner" verify --print-certs "$outputs/app-release.apk"
+"$apksigner" verify --print-certs "$apk"
 version=$(sed -n 's/.*"versionName": *"\([^"]*\)".*/\1/p' "$outputs/output-metadata.json")
 dist="$CARGO_TARGET_DIR/dist"
 mkdir -p "$dist"
-name="Easy-Transmit-$version-android-arm64.apk"
-cp "$outputs/app-release.apk" "$dist/$name"
+name="Easy-Transmit-$version-android-arm64$suffix.apk"
+cp "$apk" "$dist/$name"
 (cd "$dist" && shasum -a 256 "$name" > "$name.sha256")
 echo "已生成 target/dist/${name}（$(du -h "$dist/$name" | cut -f1)）"

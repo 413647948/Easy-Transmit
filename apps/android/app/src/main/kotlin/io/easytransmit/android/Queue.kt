@@ -3,16 +3,17 @@ package io.easytransmit.android
 import java.io.File
 import org.json.JSONArray
 
-// Durable outbound copies. Paths must stay inside the private outgoing directory.
+// Durable outbound paths: private copies inside `outgoing`, or files the user
+// picked in shared storage that `inPlace` still accepts.
 internal object Queue {
-    fun load(directory: File, peer: String, outgoing: File): List<File> {
+    fun load(directory: File, peer: String, outgoing: File, inPlace: (File) -> Boolean = { false }): List<File> {
         val file = file(directory, peer, "json") ?: return emptyList()
         val root = outgoing.canonicalFile
         val rows = runCatching { JSONArray(file.readText()) }.getOrNull() ?: return emptyList()
         return buildList {
             for (index in 0 until rows.length()) {
                 val item = File(rows.optString(index)).canonicalFile
-                if (item.isFile && item.parentFile?.parentFile == root) add(item)
+                if (item.isFile && (item.parentFile?.parentFile == root || inPlace(item))) add(item)
             }
         }
     }

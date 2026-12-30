@@ -27,8 +27,8 @@ android {
         applicationId = "io.easytransmit.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 3
-        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.3.0"
+        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 4
+        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.4.0"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -50,6 +50,13 @@ android {
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
+        }
+        // For testing on real phones: debuggable and unshrunk, but signed with
+        // the release key so it installs over, and under, release builds.
+        create("preview") {
+            initWith(getByName("debug"))
+            matchingFallbacks += "debug"
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
