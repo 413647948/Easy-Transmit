@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Network
 
 func explanation(_ error: Error) -> String {
     if let failure = error as? TransferError, case let .Failed(detail: detail) = failure {
@@ -28,7 +29,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     enum Phase: String {
         case idle = "未连接"
         case starting = "正在启动"
-        case listening = "等待对方连接"
+        case listening = "等待手机连接"
         case connecting = "正在连接"
         case recovering = "连接中断，正在恢复"
         case connected = "已连接"
@@ -68,10 +69,14 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private var recoveryError: String?
     private var usbLink: UsbLink?
     private var usbSetup: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var standby: Task<Void, Never>?
 
     var peer: Device? { devices.first }
     var active: Bool { phase != .idle }
     var connected: Bool { phase == .connected }
+    /// Waiting on the LAN for the paired phone. Nothing is in progress yet.
+    var standingBy: Bool { listen && !usb && (phase == .starting || phase == .listening || phase == .recovering) }
     var waiting: Int { max(0, outbound.count - (sending == nil ? 0 : 1)) }
     var nextFile: URL? { waiting > 0 ? outbound[outbound.count - waiting] : nil }
 
@@ -89,19 +94,61 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 outbound = Queue.load(from: setup.queue, peer: peer.id)
             }
             refreshAddresses()
+            watchNetwork()
+            standBy()
         } catch {
             setupError = explanation(error)
         }
     }
 
     func refreshAddresses() {
-        addresses = localAddresses()
+        let current = localAddresses()
+        if current != addresses { addresses = current }
+    }
+
+    // Follow the Mac onto a phone's hotspot without asking for a refresh.
+    private func watchNetwork() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            MainActor.assumeIsolated { self?.networkChanged() }
+        }
+        monitor.start(queue: .main)
+        pathMonitor = monitor
+    }
+
+    private func networkChanged() {
+        let before = addresses
+        refreshAddresses()
+        guard before != addresses else { return }
+        if !active, standby == nil, waitingForNetwork { standBy() }
+    }
+
+    private var waitingForNetwork = false
+    private var automatic = false
+
+    /// Accept the paired phone whenever the app is open.
+    private func standBy(after delay: UInt64 = 0) {
+        standby?.cancel()
+        standby = nil
+        guard !active, peer != nil, listen, !usb else { return }
+        if delay == 0 {
+            open(quietly: true)
+            return
+        }
+        standby = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.standby = nil
+            self.standBy()
+        }
     }
 
     // Only the first remembered device is ever passed to Rust. The sheet calls
     // this after verification; the picker can only select a remembered device.
     func select(_ device: Device) {
-        guard !active, let local, device.id != local.device.id else { return }
+        guard !active || standingBy, let local, device.id != local.device.id else { return }
+        if standingBy, peer?.id != device.id { leaveStandby() }
+        defer { standBy() }
         if peer?.id != device.id {
             messages = History.load(from: local.history, peer: device.id)
             draft = ""
@@ -111,7 +158,24 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         local.trusted = devices
     }
 
+    func leaveStandby() {
+        standby?.cancel()
+        standby = nil
+        waitingForNetwork = false
+        guard standingBy else { return }
+        recovery?.cancel()
+        recovery = nil
+        recovering = false
+        recoveryError = nil
+        endSession()
+    }
+
+    func resumeStandby() {
+        standBy()
+    }
+
     func listenAfterPairing(_ phone: Device, overUsb: Bool) {
+        leaveStandby()
         guard !active, let local, phone.id != local.device.id else { return }
         select(devices.first { $0.id == phone.id } ?? phone)
         listen = true
@@ -121,7 +185,9 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func forget() {
+        leaveStandby()
         guard !active, let local, let peer else { return }
+        defer { standBy() }
         History.remove(from: local.history, peer: peer.id)
         Queue.remove(from: local.queue, peer: peer.id)
         devices.removeFirst()
@@ -133,14 +199,23 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
 
     func start() {
         guard !active else { return }
+        standby?.cancel()
+        standby = nil
         recoveries = 0
         recovering = false
         recoveryError = nil
         open()
     }
 
-    private func open() {
+    private func open(quietly: Bool = false) {
         guard let local, let peer else { return }
+        automatic = quietly
+        if quietly {
+            recoveries = 0
+            recovering = false
+            recoveryError = nil
+        }
+        waitingForNetwork = false
         let address = listen ? (usb ? Usb.address : bindAddress) : remoteAddress
         do {
             session = try TransferSession(identityDir: local.identity.path,
@@ -163,6 +238,9 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func disconnect() {
+        standby?.cancel()
+        standby = nil
+        waitingForNetwork = false
         guard active else { return }
         recovery?.cancel()
         recovery = nil
@@ -172,6 +250,8 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func shutdown() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
         disconnect()
         Usb.flush()
     }
@@ -226,7 +306,25 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         if wasConnected, Date().timeIntervalSince(connectedAt) > 30 { recoveries = 0 }
         let retry = wasConnected ? interrupted : recovering
         endSession()
+        if listen, !usb, wasConnected || recovering, !(retry && recoveries < Self.maxRecoveries) {
+            // The phone left or stayed away; be ready when it comes back.
+            if !retry, let recoveryError { failure = recoveryError }
+            recovering = false
+            recoveries = 0
+            recoveryError = nil
+            append(.notice(queuedNotice("连接已结束，等待手机重新连接")))
+            standBy(after: 1)
+            return
+        }
         guard retry, recoveries < Self.maxRecoveries else {
+            if automatic, !wasConnected, recoveryError != nil {
+                // Another program may hold the port. Retry when the network changes.
+                waitingForNetwork = true
+                append(.notice("暂时无法等待手机连接：\(recoveryError ?? "")"))
+                recovering = false
+                recoveryError = nil
+                return
+            }
             if retry || recoveryError != nil {
                 failure = recoveryError ?? "连接多次中断，请检查网络后重新连接"
             }
@@ -304,6 +402,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         }
         outbound.append(contentsOf: accepted)
         pump()
+        if !active { standBy() }
     }
 
     func cancelFile() {

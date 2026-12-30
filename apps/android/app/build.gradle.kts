@@ -27,8 +27,8 @@ android {
         applicationId = "io.easytransmit.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 2
-        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.2.0"
+        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 3
+        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.3.0"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -74,4 +74,5 @@ dependencies {
     implementation("com.google.zxing:core:3.6.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
+    testImplementation("junit:junit:4.13.2")
 }

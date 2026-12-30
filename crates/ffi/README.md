@@ -6,6 +6,7 @@ Rust 负责 TCP、TLS 1.3 双向认证和文件传输；Swift 与 Kotlin 只传�
 2. 用 `peerFingerprint(certificate)` 检查配对码、计算指纹。核对双方完整指纹之后才保存可信证书。`certificateFingerprint(der)` 只对原始字节求摘要，不验证证书。
 3. 扫码配对使用独立接口，不会建立传输会话。Mac 构造 `PairingHost(identityDir, address)`，通常监听 `0.0.0.0:0`。收到 `listening` 后调用 `invitation(host, transferPort)` 生成一次性二维码字符串。手机先用 `parseInvitation` 检查局域网地址和证书，核对指纹后再构造 `PairingClient(identityDir, invitation)`。Host 收到 `request`（手机证书）后由用户决定，再调用 `respond(allow)`。双方只有在 `paired` 之后才保存对方证书。邀请 120 秒后失效，拒绝、取消或超时都不会授权传输。
 4. 构造 `TransferSession(identityDir, peerCertificate, inbox, address, listen)`。连接和文件 I/O 在独立运行时执行；地址是 `IP:端口`。每个会话只服务一台设备，关闭后重新创建。
+   不知道地址时改用 `TransferSession.discover(identityDir, peerCertificate, inbox, known, networks, sweep)` 查找一轮并直接连接。`known` 是候选 `IP:端口`，`networks` 是要广播探测的本机网段（如 `192.168.43.1/24`），`sweep` 是其中允许逐个探测的网段。找不到时 `closed` 的 `value` 为 `not_found`，不发 `error`。监听非回环 IPv4 地址的会话会在 UDP 7357 端口应答探测。
 5. 定期调用非阻塞的 `nextEvent()`，取到空值时暂停。收到 `connected` 后才能 `sendText` 或 `sendFile`。`cancelFile()` 取消本机当前发送并丢弃对端断点；`disconnect()` 正常结束会话，对端保留已收前缀。关闭后重新创建会话，再发送同一文件即可续传。Android 端释放时还应调用 `close()`。配对对象同样用 `nextEvent()` / `cancel()`，事件为 `listening`、`request`、`paired`、`error`、`closed`。
 
 `TransferEvent.kind` 是事件名，`value` 携带对应内容：

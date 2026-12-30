@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +38,7 @@ internal data class Progress(val title: String, val done: ULong = 0u, val total:
 // The Mac maps this loopback port through `adb reverse` over the USB cable.
 internal const val usbAddress = "127.0.0.1:7357"
 private const val maxRecoveries = 6
+private const val shareNotice = "已收下分享，连接 Mac 后发送"
 
 internal fun isLoopback(address: String) = address.trim().startsWith("127.0.0.1:")
 
@@ -53,6 +55,20 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     var localPrint by mutableStateOf("")
         private set
     var address by mutableStateOf("")
+    var networks by mutableStateOf(emptyList<LocalNetwork>())
+        private set
+    var searching by mutableStateOf(false)
+        private set
+    // Set by an explicit disconnect; cleared by connecting, sharing or queueing again.
+    var paused by mutableStateOf(false)
+        private set
+    var lanAllowed by mutableStateOf(lanPermitted(app))
+        private set
+    private var foreground = false
+    private var search: Job? = null
+    private var attempt: TransferSession? = null
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private var browsed = emptyList<String>()
     var peerCode by mutableStateOf("")
         private set
     var peerPrint by mutableStateOf("")
@@ -132,7 +148,9 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 busy = false
                 restored.complete(Unit)
+                if (!trusted && notice == shareNotice) notice = "已收下分享，配对并连接 Mac 后发送"
                 flushShare()
+                resumeSearch()
             }
         }
     }
@@ -220,7 +238,11 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     fun setTrust(confirmed: String?) {
         if (busy || active || scannedMac != null || localCode.isEmpty()) return
         if (confirmed == null) {
-            if (trusted) saveTrust(null, "", "")
+            if (trusted) {
+                stopSearch()
+                browsed = emptyList()
+                saveTrust(null, "", "")
+            }
         } else if (!trusted && peerPrint.isNotEmpty() && confirmed == peerPrint) {
             saveTrust(peerCode, confirmed, address)
         }
@@ -267,7 +289,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 busy = false
             }
-            if (autoConnect) startSession(afterPairing = true)
+            paused = false
+            if (autoConnect) startSession(afterPairing = true) else resumeSearch()
         }
     }
 
@@ -275,8 +298,143 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     fun connectUsb() = startSession(afterPairing = false, usb = true)
 
-    private fun startSession(afterPairing: Boolean, usb: Boolean = isLoopback(address)) {
-        if (!trusted || active || busy) return
+    fun setForeground(visible: Boolean) {
+        foreground = visible
+        lanAllowed = lanPermitted(getApplication())
+        if (visible) {
+            resumeSearch()
+            wake.trySend(Unit)
+        } else stopSearch()
+    }
+
+    fun reconnect() {
+        paused = false
+        notice = null
+        lanAllowed = lanPermitted(getApplication())
+        resumeSearch()
+        wake.trySend(Unit)
+    }
+
+    private fun stopSearch() {
+        search?.cancel()
+        search = null
+        attempt?.disconnect()
+        attempt = null
+        searching = false
+    }
+
+    // Keep looking for the paired Mac while the app is visible, so that
+    // opening it on the phone's hotspot or a shared Wi-Fi is enough.
+    private fun resumeSearch(pause: Long = 0) {
+        if (!foreground || !trusted || active || busy || paused || !lanAllowed || search != null) return
+        searching = true
+        val peer = peerPrint
+        search = viewModelScope.launch {
+            var browser: Job? = null
+            try {
+                delay(pause)
+                var misses = 0
+                var seen = emptyList<LocalNetwork>()
+                while (true) {
+                    val current = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
+                    networks = current
+                    if (current != seen) {
+                        seen = current
+                        misses = 0
+                        browsed = emptyList()
+                        browser?.cancel()
+                        browser = null
+                    }
+                    if (current.isNotEmpty()) {
+                        if (browser?.isActive != true && browsed.isEmpty() && current.any { !it.shared }) {
+                            browser = launch {
+                                browsed = browseMac(getApplication(), peer)
+                                if (browsed.isNotEmpty()) wake.trySend(Unit)
+                            }
+                        }
+                        // Scan the phone's own hotspot often and shared Wi-Fi rarely.
+                        val sweep = current.filter { if (it.shared) misses < 5 || misses % 3 == 0 else misses % 8 == 0 }
+                        val known = (browsed + address).filter { it.isNotBlank() && !isLoopback(it) }
+                            .sortedByDescending { candidate -> current.any { it.contains(candidate) } }
+                            .distinct()
+                        wake.tryReceive()
+                        val handle = TransferSession.discover(
+                            files.identity.path, peerCode, files.inbox.path,
+                            known, current.map { it.cidr }, sweep.map { it.cidr }
+                        )
+                        attempt = handle
+                        val first = try {
+                            awaitEvent(handle)
+                        } catch (e: CancellationException) {
+                            handle.disconnect()
+                            handle.close()
+                            throw e
+                        }
+                        attempt = null
+                        if (first.kind == "connected") {
+                            address = first.value
+                            search = null
+                            searching = false
+                            startSession(afterPairing = false, found = handle to first)
+                            return@launch
+                        }
+                        handle.disconnect()
+                        handle.close()
+                        if (first.kind == "error") {
+                            notice = safeDetail(first.value, "无法自动连接 Mac")
+                            paused = true
+                            return@launch
+                        }
+                        misses++
+                    }
+                    val wait = when {
+                        current.isEmpty() -> 2_000L
+                        misses < 5 -> 1_500L
+                        misses < 15 -> 4_000L
+                        else -> 8_000L
+                    }
+                    // Notice a hotspot being switched on without waiting out the backoff.
+                    var left = wait
+                    while (left > 0) {
+                        val step = minOf(left, 2_000L)
+                        if (withTimeoutOrNull(step) { wake.receive() } != null) {
+                            misses = 0
+                            break
+                        }
+                        left -= step
+                        if (left > 0 && withContext(Dispatchers.IO) { localNetworks(getApplication()) } != seen) break
+                    }
+                }
+            } catch (e: Exception) {
+                report(e, "无法自动连接 Mac")
+            } finally {
+                browser?.cancel()
+                if (search === coroutineContext.job) {
+                    search = null
+                    searching = false
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitEvent(handle: TransferSession): TransferEvent {
+        while (true) {
+            handle.nextEvent()?.let { return it }
+            delay(100)
+        }
+    }
+
+    private fun startSession(
+        afterPairing: Boolean,
+        usb: Boolean = isLoopback(address),
+        found: Pair<TransferSession, TransferEvent>? = null
+    ) {
+        if (!trusted || active || busy) {
+            found?.first?.run { disconnect(); close() }
+            return
+        }
+        stopSearch()
+        paused = false
         if (usb) {
             // Keep the remembered LAN address for the next wireless connection.
             if (isLoopback(address)) address = ""
@@ -287,22 +445,28 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
         overUsb = usb
         active = true
-        notice = null
+        if (found == null) notice = null
         viewModelScope.launch {
             // Mac switches from the one-shot pairing endpoint to its transfer listener.
             val retryUntil = if (afterPairing) SystemClock.elapsedRealtime() + 8_000 else 0L
             var recoveries = 0
             var recoveringNow = false
+            var adopted = found
+            var rest = 1_000L
             try {
                 while (!closing) {
-                    val handle = TransferSession(files.identity.path, peerCode, files.inbox.path, target, false)
+                    val handle = adopted?.first
+                        ?: TransferSession(files.identity.path, peerCode, files.inbox.path, target, false)
+                    var pending = adopted?.second
+                    adopted = null
                     session = handle
                     var connectedAt = 0L
                     var reason = ""
                     var error: String? = null
                     try {
                         while (true) {
-                            val event = handle.nextEvent()
+                            val event = pending ?: handle.nextEvent()
+                            pending = null
                             when (event?.kind) {
                                 null -> delay(100)
                                 "closed" -> {
@@ -342,10 +506,18 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                     // Only a session that held up earns a fresh retry budget.
                     if (connectedAt != 0L && now - connectedAt > 30_000) recoveries = 0
                     if (reason == "interrupted") recoveringNow = true
+                    if (!overUsb && (recoveringNow || (afterPairing && connectedAt == 0L))) {
+                        // The Mac may have moved to another address; search again.
+                        if (error != null && connectedAt != 0L) notice = safeDetail(error, "传输中断，请检查网络和剩余空间")
+                        if (connectedAt != 0L && now - connectedAt < 5_000) rest = 5_000L
+                        break
+                    }
                     if (!recoveringNow) {
                         if (error != null) {
                             notice = if (overUsb && connectedAt == 0L) "无法通过 USB 连接，请确认数据线已连接，且 Mac 已在 USB 模式下开始监听"
                             else safeDetail(error, "传输中断，请检查网络和剩余空间")
+                            // Do not loop on a fault that ended an established session.
+                            if (connectedAt != 0L) paused = true
                         }
                         break
                     }
@@ -361,17 +533,20 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 report(e, "无法连接或传输中断，请检查地址后重试")
             } finally {
+                adopted?.first?.run { disconnect(); close() }
                 active = false
                 connected = false
                 closing = false
                 recovering = false
                 incoming = null
+                resumeSearch(rest)
             }
         }
     }
 
     fun disconnect() {
         if (!active) return
+        paused = true
         closing = true
         if (recovering) notice = null
         session?.disconnect()
@@ -381,6 +556,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         when (event.kind) {
             "connected" -> {
                 connected = true
+                if (notice == shareNotice) notice = null
+                viewModelScope.launch {
+                    networks = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
+                }
                 preferences.edit().putString(localCode, "$peerCode\n$address").apply()
                 flushShare()
             }
@@ -440,7 +619,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             persistQueue()
         }
         if (!connected) {
-            notice = if (trusted) "已收下分享，连接 Mac 后发送" else "已收下分享，配对并连接 Mac 后发送"
+            notice = if (trusted || busy) shareNotice else "已收下分享，配对并连接 Mac 后发送"
+            if (paused) reconnect() else wake.trySend(Unit)
         }
         // Copy now. A share grant may expire before the user finishes pairing or connecting.
         enqueue(uris.take(20), "无法读取分享的文件")
@@ -536,12 +716,18 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         filePickerPeer = peerPrint
     }
 
-    fun filePicked(uri: Uri?) {
+    fun filePicked(uris: List<Uri>) {
         // The picker may outlive a disconnect, a new pairing or even this process.
         val peer = filePickerPeer ?: return
         filePickerPeer = null
-        if (uri == null || !trusted || peer != peerPrint) return
-        enqueue(listOf(uri), "无法读取所选文件，请检查读取权限和剩余空间")
+        if (uris.isEmpty() || !trusted || peer != peerPrint) return
+        enqueue(uris.distinct().take(20), "无法读取所选文件，请检查读取权限和剩余空间")
+        if (paused) reconnect() else wake.trySend(Unit)
+    }
+
+    override fun onCleared() {
+        stopSearch()
+        session?.disconnect()
     }
 
     fun cancelFile() {

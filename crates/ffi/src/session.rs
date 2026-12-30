@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
+    net::{SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -11,8 +11,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use easy_transmit_core::{
-    CancellationToken, Event, Identity, Outcome, Progress, Sender, Session, check_source,
-    is_interruption,
+    CancellationToken, Event, Identity, Network, Outcome, Progress, Search, Sender, Session,
+    check_source, find, is_interruption, respond,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -107,44 +107,39 @@ impl TransferSession {
             .trim()
             .parse()
             .map_err(|_| TransferError::new("请使用 IP:端口"))?;
-        let peer = decode_peer(&peer_certificate)?;
-        let state = Arc::new(State::default());
-        let (commands, rx) = mpsc::channel(16);
-        let handle = Arc::new(Self {
-            commands,
-            state: state.clone(),
-        });
-        std::thread::Builder::new()
-            .name("easy-transmit".into())
-            .spawn(move || {
-                let run = async {
-                    let identity = Identity::load(Path::new(&identity_dir))?;
-                    let session = tokio::select! {
-                        _ = state.stop.cancelled() => return Ok(""),
-                        result = establish(&state, identity, peer, address, listen) => result?,
-                    };
-                    match exchange(&state, session, PathBuf::from(inbox), rx).await {
-                        Ok(()) => Ok(""),
-                        Err(_) if state.stop.is_cancelled() => Ok(""),
-                        // The `closed` reason tells the app that retrying makes sense.
-                        Err(error) if is_interruption(&error) => Ok("interrupted"),
-                        Err(error) => Err(error),
-                    }
-                };
-                let result = Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|runtime| runtime.block_on(run));
-                state.connected.store(false, Ordering::Release);
-                let reason = result.unwrap_or_else(|error| {
-                    state.emit(TransferEvent::new("error", format!("{error:#}")));
-                    ""
-                });
-                state.emit(TransferEvent::new("closed", reason));
-            })
-            .map_err(TransferError::new)?;
-        Ok(handle)
+        let route = if listen {
+            Route::Listen(address)
+        } else {
+            Route::Dial(address)
+        };
+        Self::start(identity_dir, peer_certificate, inbox, route)
+    }
+
+    /// Find the paired listener on the given local networks (`IP/prefix`) and
+    /// connect to it. `sweep` lists the networks that may also be scanned.
+    /// When nothing answers, `closed` carries `not_found`.
+    #[uniffi::constructor]
+    pub fn discover(
+        identity_dir: String,
+        peer_certificate: String,
+        inbox: String,
+        known: Vec<String>,
+        networks: Vec<String>,
+        sweep: Vec<String>,
+    ) -> Result<Arc<Self>, TransferError> {
+        let parse = |list: Vec<String>| -> Vec<Network> {
+            list.iter().filter_map(|n| n.parse().ok()).collect()
+        };
+        let search = Search {
+            known: known
+                .iter()
+                .filter_map(|a| a.trim().parse::<SocketAddrV4>().ok())
+                .filter(|a| a.port() != 0 && (a.ip().is_private() || a.ip().is_link_local()))
+                .collect(),
+            networks: parse(networks),
+            sweep: parse(sweep),
+        };
+        Self::start(identity_dir, peer_certificate, inbox, Route::Find(search))
     }
 
     pub fn next_event(&self) -> Option<TransferEvent> {
@@ -182,7 +177,62 @@ impl TransferSession {
     }
 }
 
+enum Route {
+    Listen(SocketAddr),
+    Dial(SocketAddr),
+    Find(Search),
+}
+
 impl TransferSession {
+    fn start(
+        identity_dir: String,
+        peer_certificate: String,
+        inbox: String,
+        route: Route,
+    ) -> Result<Arc<Self>, TransferError> {
+        let peer = decode_peer(&peer_certificate)?;
+        let state = Arc::new(State::default());
+        let (commands, rx) = mpsc::channel(16);
+        let handle = Arc::new(Self {
+            commands,
+            state: state.clone(),
+        });
+        std::thread::Builder::new()
+            .name("easy-transmit".into())
+            .spawn(move || {
+                let run = async {
+                    let identity = Identity::load(Path::new(&identity_dir))?;
+                    let session = tokio::select! {
+                        _ = state.stop.cancelled() => return Ok(""),
+                        result = establish(&state, identity, peer, route) => result?,
+                    };
+                    let Some(session) = session else {
+                        return Ok("not_found");
+                    };
+                    match exchange(&state, session, PathBuf::from(inbox), rx).await {
+                        Ok(()) => Ok(""),
+                        Err(_) if state.stop.is_cancelled() => Ok(""),
+                        // The `closed` reason tells the app that retrying makes sense.
+                        Err(error) if is_interruption(&error) => Ok("interrupted"),
+                        Err(error) => Err(error),
+                    }
+                };
+                let result = Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| runtime.block_on(run));
+                state.connected.store(false, Ordering::Release);
+                let reason = result.unwrap_or_else(|error| {
+                    state.emit(TransferEvent::new("error", format!("{error:#}")));
+                    ""
+                });
+                state.emit(TransferEvent::new("closed", reason));
+            })
+            .map_err(TransferError::new)?;
+        Ok(handle)
+    }
+
     fn enqueue(&self, command: Command) -> Result<(), TransferError> {
         if !self.state.connected.load(Ordering::Acquire) || self.state.stop.is_cancelled() {
             return Err(TransferError::new("设备未连接"));
@@ -199,42 +249,74 @@ impl Drop for TransferSession {
     }
 }
 
+// A listener that was just cancelled may hold the port for a moment longer.
+async fn bind(address: SocketAddr) -> Result<TcpListener> {
+    let mut attempts = 0;
+    loop {
+        match TcpListener::bind(address).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempts < 10 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result.context("无法监听此地址"),
+        }
+    }
+}
+
 async fn establish(
     state: &State,
     identity: Identity,
     peer: Vec<u8>,
-    address: SocketAddr,
-    listen: bool,
-) -> Result<Session> {
-    let (session, remote) = if listen {
-        let listener = TcpListener::bind(address).await.context("无法监听此地址")?;
-        state.emit(TransferEvent::new(
-            "listening",
-            listener.local_addr()?.to_string(),
-        ));
-        loop {
-            let (socket, remote) = listener.accept().await?;
-            // Do not let an unpaired connection terminate the listener.
-            if let Ok(session) = identity.accept(socket, &peer).await {
-                break (session, remote);
+    route: Route,
+) -> Result<Option<Session>> {
+    let (session, remote) = match route {
+        Route::Listen(address) => {
+            let listener = bind(address).await?;
+            let bound = listener.local_addr()?;
+            state.emit(TransferEvent::new("listening", bound.to_string()));
+            let fingerprint = identity.fingerprint();
+            let discoverable = bound.is_ipv4() && !bound.ip().is_loopback();
+            let answering = async {
+                if discoverable {
+                    let _ = respond(&fingerprint, bound.port()).await;
+                }
+                std::future::pending::<()>().await
+            };
+            let accepting = async {
+                loop {
+                    let (socket, remote) = listener.accept().await?;
+                    // Do not let an unpaired connection terminate the listener.
+                    if let Ok(session) = identity.accept(socket, &peer).await {
+                        return anyhow::Ok((session, remote));
+                    }
+                }
+            };
+            tokio::select! {
+                accepted = accepting => accepted?,
+                _ = answering => unreachable!(),
             }
         }
-    } else {
-        let socket = timeout(Duration::from_secs(10), TcpStream::connect(address))
-            .await
-            .context("连接超时")?
-            .context("无法连接对方设备")?;
-        (
-            identity
-                .connect(socket, &peer)
+        Route::Dial(address) => {
+            let socket = timeout(Duration::from_secs(10), TcpStream::connect(address))
                 .await
-                .context("认证失败，请核对双方配对码")?,
-            address,
-        )
+                .context("连接超时")?
+                .context("无法连接对方设备")?;
+            (
+                identity
+                    .connect(socket, &peer)
+                    .await
+                    .context("认证失败，请核对双方配对码")?,
+                address,
+            )
+        }
+        Route::Find(search) => match find(&identity, &peer, &search).await {
+            Some((session, remote)) => (session, remote.into()),
+            None => return Ok(None),
+        },
     };
     state.connected.store(true, Ordering::Release);
     state.emit(TransferEvent::new("connected", remote.to_string()));
-    Ok(session)
+    Ok(Some(session))
 }
 
 async fn exchange(

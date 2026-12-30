@@ -75,7 +75,7 @@ struct Conversation: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping, perform: acceptDrop)
-        .sheet(isPresented: $scanning) {
+        .sheet(isPresented: $scanning, onDismiss: model.resumeStandby) {
             ScanPairingSheet(local: local, preferUsb: model.usb, confirm: model.listenAfterPairing)
         }
         .alert("停止当前连接尝试并扫码配对？", isPresented: $confirmStop) {
@@ -97,7 +97,8 @@ struct Conversation: View {
         if model.connected { return "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" }
         let how = !model.listen ? "让对方先开始监听，再从左侧输入对方的地址并连接。" :
             model.usb ? "本机开始监听后，请在手机上点「通过 USB 连接」。" :
-            "本机开始监听后，请在手机上发现本机或输入本机局域网地址。"
+            model.active ? "让 Mac 连上手机热点或同一个 Wi-Fi，在手机上打开 Easy-Transmit 就会自动连接。" :
+            "点左侧「开始监听」，再在手机上打开 Easy-Transmit。"
         return how + "现在也可以先把文件拖进来排队。"
     }
 
@@ -115,7 +116,10 @@ struct Conversation: View {
 
     private var scanButton: some View {
         Button {
-            if model.active { confirmStop = true } else { scanning = true }
+            if model.standingBy {
+                model.leaveStandby()
+                scanning = true
+            } else if model.active { confirmStop = true } else { scanning = true }
         } label: {
             Label("扫码配对", systemImage: "qrcode")
         }
@@ -130,12 +134,13 @@ struct Conversation: View {
 
     private var welcome: some View {
         VStack(spacing: 14) {
-            Image(systemName: "arrow.left.arrow.right.circle.fill")
-                .font(.system(size: 54))
-                .foregroundStyle(Color.accentColor)
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .frame(width: 88, height: 88)
+                .accessibilityHidden(true)
             if model.peer == nil {
                 Text("在两台设备之间互传").font(.title2.bold())
-                Text("用同一局域网内的手机扫描本机二维码，再核对指纹。连接后可把文件拖进窗口发送。")
+                Text("让 Mac 连上手机热点或同一个 Wi-Fi，用手机扫描本机二维码并核对指纹。之后打开两端应用就会自动连接。")
                     .foregroundStyle(.secondary)
                 scanButton
                 Button("手动配对…") { pairing = true }.buttonStyle(.link)

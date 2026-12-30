@@ -1,11 +1,13 @@
 //! Easy-Transmit's paired, point-to-point transport.
 
+mod discovery;
 mod file;
 mod pairing;
 mod session;
 mod usb;
 mod wire;
 
+pub use discovery::{Network, Search, TRANSFER_PORT, find, respond};
 pub use file::{Outcome, PARTIAL_DIR, Progress, check_source};
 pub use pairing::{Identity, Session};
 pub use session::{Event, Receiver, Sender, is_interruption};

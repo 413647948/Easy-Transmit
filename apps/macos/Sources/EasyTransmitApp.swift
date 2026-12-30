@@ -21,7 +21,7 @@ struct EasyTransmitApp: App {
                         Divider()
                         Conversation(model: model, local: local, pairing: $pairing)
                     }
-                    .sheet(isPresented: $pairing) {
+                    .sheet(isPresented: $pairing, onDismiss: model.resumeStandby) {
                         PairingSheet(local: local.device, confirm: model.select)
                     }
                 } else if let error = model.setupError {
@@ -77,7 +77,7 @@ private struct Sidebar: View {
                 }
                 Fingerprint(device: local.device)
                 Divider()
-                devices.disabled(model.active)
+                devices.disabled(model.active && !model.standingBy)
                 Divider()
                 connection
             }
@@ -92,7 +92,10 @@ private struct Sidebar: View {
             HStack {
                 Label("可信设备", systemImage: "checkmark.shield").font(.headline)
                 Spacer()
-                Button("手动配对…") { pairing = true }
+                Button("手动配对…") {
+                    model.leaveStandby()
+                    pairing = true
+                }
             }
             if let peer = model.peer {
                 Picker("可信设备", selection: Binding(
@@ -129,8 +132,10 @@ private struct Sidebar: View {
             Picker("连接方式", selection: Binding(
                 get: { !model.listen ? 1 : model.usb ? 2 : 0 },
                 set: { mode in
+                    model.leaveStandby()
                     model.listen = mode != 1
                     model.usb = mode == 2
+                    model.resumeStandby()
                 }
             )) {
                 Text("本机监听").tag(0)
@@ -139,7 +144,7 @@ private struct Sidebar: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(model.active)
+            .disabled(model.active && !model.standingBy)
             if model.listen && model.usb {
                 usbHints
             } else {
@@ -167,7 +172,7 @@ private struct Sidebar: View {
                 .controlSize(.large)
                 .disabled(model.peer == nil || (model.listen ? model.bindAddress : model.remoteAddress).isEmpty)
             }
-            Text("连接后仅自动接收所选设备的文件。意外断开时会重试，未发完的文件会保留。")
+            Text("打开应用后会自动等待已配对的手机，仅接收所选设备的文件。意外断开时会重试，未发完的文件会保留。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -194,11 +199,11 @@ private struct Sidebar: View {
         let addresses = bound.hasPrefix("0.0.0.0:") ? model.addresses.map { "\($0):\(port)" } : [bound]
         return VStack(alignment: .leading, spacing: 5) {
             if model.discoveryUnavailable {
-                Text("无法发布局域网服务，请在手机上手动输入地址。")
+                Text("Bonjour 暂不可用，手机仍会尝试自动查找。")
                     .foregroundStyle(.orange)
             }
             HStack {
-                Text("告诉对方同一局域网内的地址").foregroundStyle(.secondary)
+                Text("本机地址（手动连接时使用）").foregroundStyle(.secondary)
                 Spacer()
                 Button(action: model.refreshAddresses) {
                     Image(systemName: "arrow.clockwise")

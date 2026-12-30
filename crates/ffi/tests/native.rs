@@ -175,3 +175,22 @@ async fn sessions_report_interruptions_and_resume_after_reconnecting() {
     next(&server, "peer_cancelled").await;
     assert_eq!(root.join("in").read_dir().unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn an_empty_search_closes_without_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let phone = path(root, "phone");
+    let mac_code = local_certificate(path(root, "mac")).unwrap();
+    local_certificate(phone.clone()).unwrap();
+    let search = TransferSession::discover(
+        phone,
+        mac_code,
+        path(root, "in"),
+        vec!["127.0.0.1:7357".into(), "nonsense".into()],
+        vec!["8.8.8.8/24".into()],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(next(&search, "closed").await.value, "not_found");
+}

@@ -68,7 +68,7 @@ struct ScanPairingSheet: View {
                     .accessibilityLabel("一次性配对二维码")
                 Fingerprint(device: local.device, centered: true).frame(width: 300)
                 Text(address == Usb.host ? "保持数据线连接，用手机扫码。请勿分享二维码或截图。" :
-                        "用同一局域网内的手机扫码。请勿分享二维码或截图。")
+                        "用同一热点或 Wi-Fi 下的手机扫码。请勿分享二维码或截图。")
                     .foregroundStyle(.secondary)
             case .reviewing(let phone):
                 VStack(alignment: .leading, spacing: 16) {
@@ -147,7 +147,7 @@ struct ScanPairingSheet: View {
             } else if let first = lan.first {
                 address = first
             } else {
-                phase = .stopped("未找到本机局域网 IPv4 地址，请连接 Wi-Fi 或以太网后刷新，或改用 USB 数据线。")
+                phase = .stopped("未找到本机局域网 IPv4 地址，请连接手机热点、Wi-Fi 或以太网后刷新，或改用 USB 数据线。")
                 return
             }
         }

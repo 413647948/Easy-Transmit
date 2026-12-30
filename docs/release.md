@@ -63,4 +63,4 @@ EASY_TRANSMIT_NOTARY_PROFILE=easy-transmit \
 
 ## 体积
 
-发布构建对 Rust 启用 LTO 并去除符号，传输、加密和摘要相关的库仍按速度优化。Android 启用 R8 代码和资源压缩，`apps/android/app/proguard-rules.pro` 保留 JNA 和 UniFFI 绑定，因为它们依赖反射。macOS 链接时去除未使用代码和本地符号。CI 要求两端安装包都小于 20 MB。本版本的 Android ARM64 发布包约 5.7 MB，此前的调试包约 18 MB。
+发布构建对 Rust 启用 LTO 并去除符号，传输、加密和摘要相关的库仍按速度优化。Android 启用 R8 代码和资源压缩，`apps/android/app/proguard-rules.pro` 保留 JNA 和 UniFFI 绑定，因为它们依赖反射。macOS 链接时去除未使用代码和本地符号。CI 要求两端安装包都小于 20 MB。Android ARM64 发布包约 6 MB，调试包约 18 MB。

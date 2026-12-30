@@ -1,70 +1,97 @@
 package io.easytransmit.android
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import java.net.Inet4Address
+import java.net.NetworkInterface
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
-@Composable
-internal fun NearbyMac(fingerprint: String, onAddress: (String) -> Unit) {
-    val prefix = fingerprint.take(16).lowercase()
-    if (!prefix.matches(Regex("[0-9a-f]{16}"))) return
-    val context = LocalContext.current
-    fun permitted() = Build.VERSION.SDK_INT < 37 || context.checkSelfPermission(
-        Manifest.permission.ACCESS_LOCAL_NETWORK
-    ) == PackageManager.PERMISSION_GRANTED
+/** One IPv4 network this phone is on. `shared` marks a network the phone itself provides. */
+internal data class LocalNetwork(val host: String, val prefix: Int, val shared: Boolean) {
+    val cidr get() = "$host/$prefix"
 
-    var refresh by remember(fingerprint) { mutableIntStateOf(0) }
-    var addresses by remember(fingerprint, refresh) { mutableStateOf(emptyList<String>()) }
-    var status by remember(fingerprint, refresh) { mutableStateOf("正在查找附近的 Mac…") }
-    val permission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
-        if (granted) refresh++ else status = "未获局域网权限，可手动填写地址"
-    }
-    LaunchedEffect(fingerprint, refresh) {
-        if (!permitted()) {
-            status = "允许访问局域网后可查找附近的 Mac"
-            return@LaunchedEffect
-        }
-        val nsd = context.applicationContext.getSystemService(NsdManager::class.java)
-        addresses = nsd?.let { MacSearch(it, prefix).search() }.orEmpty()
-        status = if (addresses.isEmpty()) "未找到 Mac，可手动填写地址"
-        else "选择地址，连接时仍会验证 Mac 身份"
-    }
-
-    Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton(onClick = {
-                if (Build.VERSION.SDK_INT >= 37 && !permitted()) {
-                    permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                } else refresh++
-            }) { Text(if (permitted()) "刷新" else "允许查找") }
-        }
-        addresses.forEach { address ->
-            TextButton(onClick = { onAddress(address) }) { Text("使用 $address") }
-        }
+    fun contains(address: String): Boolean {
+        val own = ipv4(host) ?: return false
+        val other = ipv4(address.substringBefore(':')) ?: return false
+        val mask = -1 shl (32 - prefix)
+        return own and mask == other and mask
     }
 }
 
-// One bounded search per refresh. Older NSD implementations only allow one resolution at a time.
+private fun ipv4(text: String): Int? {
+    val parts = text.split('.')
+    if (parts.size != 4) return null
+    return parts.fold(0) { value, part ->
+        val octet = part.toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+        (value shl 8) or octet
+    }
+}
+
+private fun isLocalIpv4(host: String): Boolean {
+    val value = ipv4(host) ?: return false
+    return value ushr 24 == 10 || value ushr 20 == 0xac1 || value ushr 16 == 0xc0a8 || value ushr 16 == 0xa9fe
+}
+
+// Wi-Fi, hotspot, USB tethering, Bluetooth tethering and Ethernet across vendors.
+// Cellular, VPN and other internal interfaces never match.
+private val lanInterface = Regex("""^(wlan|swlan|softap|ap|wigig|wifi|ml_|p2p|rndis|ncm|usb|eth|bt-pan|bridge|br)[\w.-]*$""")
+private val tetherOnly = Regex("""^(swlan|softap|ap|rndis|ncm|usb|bt-pan)[\w.-]*$""")
+
+/**
+ * Classify an interface. `upstream` holds the interfaces of networks the phone
+ * joined as a client, or null when that is unknown. A LAN interface outside
+ * that set is one the phone serves, such as the system hotspot.
+ */
+internal fun classify(name: String, host: String, prefix: Int, upstream: Set<String>?): LocalNetwork? {
+    if (!lanInterface.matches(name) || !isLocalIpv4(host) || prefix !in 8..30) return null
+    val shared = tetherOnly.matches(name) || (upstream != null && name !in upstream && !name.startsWith("eth"))
+    return LocalNetwork(host, prefix, shared)
+}
+
+internal fun lanPermitted(context: Context) = Build.VERSION.SDK_INT < 37 ||
+    context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
+/** Current local networks, the phone's own hotspot first. */
+@Suppress("DEPRECATION")
+internal fun localNetworks(context: Context): List<LocalNetwork> {
+    val upstream = runCatching {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return@runCatching null
+        manager.allNetworks.filter { network ->
+            val caps = manager.getNetworkCapabilities(network)
+            // Newer systems may list tethered networks too; those offer no internet.
+            caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }.mapNotNull { manager.getLinkProperties(it)?.interfaceName }.toSet()
+    }.getOrNull()
+    val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull().orEmpty()
+    return interfaces.flatMap { link ->
+        runCatching {
+            if (!link.isUp || link.isLoopback || link.isPointToPoint) emptyList()
+            else link.interfaceAddresses.mapNotNull { entry ->
+                val host = (entry.address as? Inet4Address)?.hostAddress ?: return@mapNotNull null
+                classify(link.name, host, entry.networkPrefixLength.toInt(), upstream)
+            }
+        }.getOrDefault(emptyList())
+    }.distinct().sortedByDescending { it.shared }
+}
+
+/** Look for the paired Mac through system service discovery, which covers ordinary Wi-Fi. */
+internal suspend fun browseMac(context: Context, fingerprint: String): List<String> {
+    val prefix = fingerprint.take(16).lowercase()
+    if (!prefix.matches(Regex("[0-9a-f]{16}"))) return emptyList()
+    val nsd = context.applicationContext.getSystemService(NsdManager::class.java) ?: return emptyList()
+    return MacSearch(nsd, prefix).search()
+}
+
 @Suppress("DEPRECATION")
 private class MacSearch(private val nsd: NsdManager, prefix: String) : NsdManager.DiscoveryListener {
     private val name = Regex("""Easy-Transmit-$prefix(?: \([0-9]+\))?""")

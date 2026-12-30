@@ -60,4 +60,4 @@ mkdir -p "$dist"
 name="Easy-Transmit-$version-android-arm64.apk"
 cp "$outputs/app-release.apk" "$dist/$name"
 (cd "$dist" && shasum -a 256 "$name" > "$name.sha256")
-echo "已生成 target/dist/$name（$(du -h "$dist/$name" | cut -f1)）"
+echo "已生成 target/dist/${name}（$(du -h "$dist/$name" | cut -f1)）"
