@@ -39,7 +39,7 @@ struct EasyTransmitApp: App {
             .task { await model.prepare() }
             .onDisappear { model.disconnect() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                model.disconnect()
+                model.shutdown()
             }
             .alert("操作未完成", isPresented: Binding(
                 get: { model.failure != nil },
@@ -126,19 +126,30 @@ private struct Sidebar: View {
     private var connection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("连接方式", systemImage: "network").font(.headline)
-            Picker("连接方式", selection: $model.listen) {
-                Text("本机监听").tag(true)
-                Text("连接对方").tag(false)
+            Picker("连接方式", selection: Binding(
+                get: { !model.listen ? 1 : model.usb ? 2 : 0 },
+                set: { mode in
+                    model.listen = mode != 1
+                    model.usb = mode == 2
+                }
+            )) {
+                Text("本机监听").tag(0)
+                Text("USB").tag(2)
+                Text("连接对方").tag(1)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(model.active)
-            TextField(model.listen ? "监听 IP:端口" : "对方 IP:端口",
-                      text: model.listen ? $model.bindAddress : $model.remoteAddress)
-                .textFieldStyle(.roundedBorder)
-                .disabled(model.active)
+            if model.listen && model.usb {
+                usbHints
+            } else {
+                TextField(model.listen ? "监听 IP:端口" : "对方 IP:端口",
+                          text: model.listen ? $model.bindAddress : $model.remoteAddress)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(model.active)
+            }
             if model.listen {
-                addressHints
+                if !model.usb { addressHints }
             } else {
                 Text("请先让对方开始监听，例如 192.168.1.8:7357。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -159,6 +170,22 @@ private struct Sidebar: View {
             Text("连接后仅自动接收所选设备的文件。意外断开时会重试，未发完的文件会保留。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private var usbHints: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let device = model.usbDevice {
+                Label("USB 通道已就绪：\(device)", systemImage: "cable.connector")
+                if !model.connected {
+                    Text("请在手机上点「通过 USB 连接」。").foregroundStyle(.secondary)
+                }
+            } else {
+                Text("用数据线连接手机，开启 USB 调试并允许这台电脑。本机需要安装 adb。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var addressHints: some View {

@@ -43,6 +43,18 @@ struct Conversation: View {
             if let event = model.sending {
                 TransferRow(event: event, cancelling: model.cancelling, cancel: model.cancelFile)
             }
+            if let next = model.nextFile {
+                HStack(spacing: 12) {
+                    Label("待发送 \(model.waiting) 个 · \(next.lastPathComponent)", systemImage: "clock")
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if !model.connected { Text("连接后自动发送").foregroundStyle(.secondary) }
+                    Button("清空", action: model.clearQueue)
+                }
+                .font(.caption)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+            }
             Divider()
             composer.padding(16)
         }
@@ -53,18 +65,18 @@ struct Conversation: View {
                     .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8]))
                     .padding(10)
                     .overlay {
-                            Text(model.connected ? "松开即可发送文件" : "松开后加入待发送队列")
-                                .font(.headline)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(.regularMaterial, in: Capsule())
+                        Text(dropHint)
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
                     }
                     .allowsHitTesting(false)
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping, perform: acceptDrop)
         .sheet(isPresented: $scanning) {
-            ScanPairingSheet(local: local, confirm: model.listenAfterPairing)
+            ScanPairingSheet(local: local, preferUsb: model.usb, confirm: model.listenAfterPairing)
         }
         .alert("停止当前连接尝试并扫码配对？", isPresented: $confirmStop) {
             Button("取消", role: .cancel) {}
@@ -74,6 +86,19 @@ struct Conversation: View {
                 scanning = true
             }
         }
+    }
+
+    private var dropHint: String {
+        if model.connected { return "松开即可发送文件" }
+        return model.peer == nil ? "请先配对设备" : "松开后加入待发送队列"
+    }
+
+    private var welcomeHint: String {
+        if model.connected { return "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" }
+        let how = !model.listen ? "让对方先开始监听，再从左侧输入对方的地址并连接。" :
+            model.usb ? "本机开始监听后，请在手机上点「通过 USB 连接」。" :
+            "本机开始监听后，请在手机上发现本机或输入本机局域网地址。"
+        return how + "现在也可以先把文件拖进来排队。"
     }
 
     private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -116,10 +141,7 @@ struct Conversation: View {
                 Button("手动配对…") { pairing = true }.buttonStyle(.link)
             } else {
                 Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
-                Text(model.connected ? "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" :
-                        model.peer != nil ? "未连接时也可以先拖入文件，连接后会按顺序发送。中断后会自动重连并续传。" :
-                        model.listen ? "本机开始监听后，请在手机上发现本机或输入本机局域网地址。" :
-                        "让对方先开始监听，再从左侧输入对方的地址并连接。")
+                Text(welcomeHint)
                     .foregroundStyle(.secondary)
                 if !model.connected { scanButton }
             }
@@ -149,7 +171,7 @@ struct Conversation: View {
             Button {
                 choosingFile = true
             } label: {
-                Label("发送文件", systemImage: "paperclip")
+                Label(model.connected ? "发送文件" : "添加待发送文件", systemImage: "paperclip")
             }
             .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data],
                           allowsMultipleSelection: true) { result in

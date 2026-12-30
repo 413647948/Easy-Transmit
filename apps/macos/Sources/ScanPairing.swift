@@ -25,11 +25,13 @@ struct ScanPairingSheet: View {
     }
 
     let local: LocalSetup
-    let confirm: (Device) -> Void
+    let preferUsb: Bool
+    let confirm: (Device, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var addresses: [String] = []
     @State private var address = ""
     @State private var host: PairingHost?
+    @State private var usbLink: UsbLink?
     @State private var attempt = UUID()
     @State private var phase = Phase.starting
     @State private var checked = false
@@ -53,17 +55,20 @@ struct ScanPairingSheet: View {
             case .starting:
                 ProgressView("正在生成一次性邀请…")
             case .scanning(let image):
-                Picker("本机局域网地址", selection: Binding(
+                Picker("连接方式", selection: Binding(
                     get: { address }, set: { refresh(preferred: $0) }
                 )) {
-                    ForEach(addresses, id: \.self) { Text($0).tag($0) }
+                    ForEach(addresses, id: \.self) { option in
+                        Text(option == Usb.host ? "USB 数据线" : "局域网 \(option)").tag(option)
+                    }
                 }
                 Image(decorative: image, scale: 1)
                     .resizable().interpolation(.none)
                     .frame(width: codeSide, height: codeSide)
                     .accessibilityLabel("一次性配对二维码")
                 Fingerprint(device: local.device, centered: true).frame(width: 300)
-                Text("用同一局域网内的手机扫码。请勿分享二维码或截图。")
+                Text(address == Usb.host ? "保持数据线连接，用手机扫码。请勿分享二维码或截图。" :
+                        "用同一局域网内的手机扫码。请勿分享二维码或截图。")
                     .foregroundStyle(.secondary)
             case .reviewing(let phone):
                 VStack(alignment: .leading, spacing: 16) {
@@ -77,6 +82,11 @@ struct ScanPairingSheet: View {
                 ProgressView("正在回复手机…")
             case .stopped(let reason):
                 Text(reason).fixedSize(horizontal: false, vertical: true)
+                if address == Usb.host, let lan = addresses.first(where: { $0 != Usb.host }) {
+                    Button("改用局域网配对") { refresh(preferred: lan) }
+                } else if address != Usb.host {
+                    Button("改用 USB 数据线配对") { refresh(preferred: Usb.host) }
+                }
             }
             HStack {
                 Button("取消") {
@@ -116,6 +126,8 @@ struct ScanPairingSheet: View {
     private func cancel() {
         host?.cancel()
         host = nil
+        Usb.close(usbLink)
+        usbLink = nil
     }
 
     private func refresh(preferred: String) {
@@ -127,17 +139,25 @@ struct ScanPairingSheet: View {
 
     private func run() async {
         guard !Task.isCancelled else { return }
-        addresses = localAddresses().filter(isPairingAddress)
-        guard let first = addresses.first else {
-            phase = .stopped("未找到本机局域网 IPv4 地址，请连接 Wi-Fi 或以太网后刷新。")
-            return
+        let lan = localAddresses().filter(isPairingAddress)
+        addresses = lan + [Usb.host]
+        if !addresses.contains(address) {
+            if preferUsb {
+                address = Usb.host
+            } else if let first = lan.first {
+                address = first
+            } else {
+                phase = .stopped("未找到本机局域网 IPv4 地址，请连接 Wi-Fi 或以太网后刷新，或改用 USB 数据线。")
+                return
+            }
         }
-        if !addresses.contains(address) { address = first }
+        let overUsb = address == Usb.host
         checked = false
         remaining = 120
         let started = ContinuousClock.now
         do {
-            let current = try PairingHost(identityDir: local.identity.path, address: "0.0.0.0:0")
+            let current = try PairingHost(identityDir: local.identity.path,
+                                          address: overUsb ? "\(Usb.host):0" : "0.0.0.0:0")
             host = current
             // Refresh replaces the host. A cancelled task must not process its
             // queued events as a response to a newer invitation.
@@ -148,6 +168,14 @@ struct ScanPairingSheet: View {
                     switch event.kind {
                     case "listening":
                         let invitation = try current.invitation(host: address, transferPort: TransferModel.transferPort)
+                        if overUsb, let port = event.value.split(separator: ":").last.flatMap({ UInt16($0) }) {
+                            let link = try await Usb.open([port])
+                            guard !Task.isCancelled, host === current else {
+                                Usb.close(link)
+                                return
+                            }
+                            usbLink = link
+                        }
                         guard let image = qrImage(invitation) else {
                             phase = .stopped("无法生成二维码，请刷新重试。")
                             return
@@ -174,7 +202,7 @@ struct ScanPairingSheet: View {
                         host = nil
                         if let paired {
                             dismiss()
-                            confirm(paired)
+                            confirm(paired, overUsb)
                         } else if case .responding(nil) = phase {
                             phase = .stopped("已拒绝配对。")
                         } else {

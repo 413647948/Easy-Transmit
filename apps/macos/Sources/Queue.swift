@@ -9,12 +9,16 @@ enum Queue {
         else { return [] }
         return rows.compactMap { path in
             guard path.hasPrefix("/"), path.utf8.count <= 4096 else { return nil }
-            let file = URL(fileURLWithPath: path)
-            var directory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: file.path, isDirectory: &directory),
-                  !directory.boolValue else { return nil }
-            return file
+            // Missing files are reported and skipped when their turn comes.
+            return URL(fileURLWithPath: path)
         }
+    }
+
+    static func isSendable(_ url: URL) -> Bool {
+        var directory: ObjCBool = false
+        return url.isFileURL
+            && FileManager.default.fileExists(atPath: url.path, isDirectory: &directory)
+            && !directory.boolValue
     }
 
     static func save(_ files: [URL], to directory: URL, peer: String) {

@@ -107,14 +107,15 @@ private fun App(model: TransferModel) {
                 }
             }
             val review = model.scannedMac
+            val pick = {
+                model.beginFilePick()
+                open.launch(arrayOf("*/*"))
+            }
             when {
                 model.busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                model.active -> Conversation(model, {
-                    model.beginFilePick()
-                    open.launch(arrayOf("*/*"))
-                }, export)
+                model.active -> Conversation(model, pick, export)
                 review != null -> ReviewPairing(model, review)
-                model.localCode.isNotEmpty() -> Pairing(model)
+                model.localCode.isNotEmpty() -> Pairing(model, pick)
             }
         }
     }
@@ -158,13 +159,16 @@ private fun ScanButton(model: TransferModel) {
 }
 
 @Composable
-private fun NetworkButton(model: TransferModel, label: String, enabled: Boolean = true, action: () -> Unit) {
+private fun NetworkButton(
+    model: TransferModel, label: String, enabled: Boolean = true, local: Boolean = false, action: () -> Unit
+) {
     val context = LocalContext.current
     val permission = rememberLauncherForActivityResult(RequestPermission()) { granted ->
         if (granted) action() else model.notice = "需要局域网权限才能连接 Mac，请在系统设置中允许"
     }
     Button(onClick = {
-        if (Build.VERSION.SDK_INT >= 37 && context.checkSelfPermission(
+        // A USB tunnel ends on the loopback interface and needs no LAN access.
+        if (!local && Build.VERSION.SDK_INT >= 37 && context.checkSelfPermission(
                 Manifest.permission.ACCESS_LOCAL_NETWORK
             ) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -189,9 +193,10 @@ private fun ReviewPairing(model: TransferModel, mac: ScannedMac) {
         } else {
             Text("核对 Mac 指纹", style = MaterialTheme.typography.headlineSmall)
             Text("请与 Mac 屏幕上的本机指纹逐字核对。双方确认后将自动连接并接收文件。")
-            Text("Mac · ${mac.address}", fontWeight = FontWeight.Bold)
+            val usb = isLoopback(mac.address)
+            Text(if (usb) "Mac · USB 数据线" else "Mac · ${mac.address}", fontWeight = FontWeight.Bold)
             Fingerprint(mac.fingerprint)
-            NetworkButton(model, "一致，发送配对请求") { model.requestPairing(mac) }
+            NetworkButton(model, "一致，发送配对请求", local = usb) { model.requestPairing(mac) }
         }
         OutlinedButton(onClick = model::cancelPairing, modifier = Modifier.fillMaxWidth()) {
             Text("取消配对")
@@ -200,7 +205,7 @@ private fun ReviewPairing(model: TransferModel, mac: ScannedMac) {
 }
 
 @Composable
-private fun Pairing(model: TransferModel) {
+private fun Pairing(model: TransferModel, pick: () -> Unit) {
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     var verifying by remember { mutableStateOf<String?>(null) }
     var forgetting by remember { mutableStateOf(false) }
@@ -214,6 +219,13 @@ private fun Pairing(model: TransferModel) {
             Text("让 Mac 在同一局域网内开始监听。连接期间会自动接收文件。",
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             NearbyMac(model.peerPrint) { model.address = it }
+            OutlinedButton(onClick = model::connectUsb, modifier = Modifier.fillMaxWidth()) {
+                Text("通过 USB 连接")
+            }
+            Column {
+                QueueRow(model)
+                TextButton(onClick = pick) { Text("添加待发送文件") }
+            }
         } else {
             Text("在同一局域网内打开 Mac 上的配对二维码。扫码在本机完成，仅需相机权限。",
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -257,7 +269,7 @@ private fun Pairing(model: TransferModel) {
         } else {
             Text("已信任 · Mac 指纹", fontWeight = FontWeight.Bold)
             Fingerprint(model.peerPrint)
-            NetworkButton(model, "连接 Mac", model.address.isNotBlank(), model::connect)
+            NetworkButton(model, "连接 Mac", model.address.isNotBlank(), action = model::connect)
             TextButton(onClick = { forgetting = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
                 Text("忘记此设备", color = MaterialTheme.colorScheme.error)
             }
@@ -284,7 +296,7 @@ private fun Pairing(model: TransferModel) {
         AlertDialog(
             onDismissRequest = { forgetting = false },
             title = { Text("忘记这台 Mac？") },
-            text = { Text("下次连接需要重新配对。已收到的文件会保留。") },
+            text = { Text("下次连接需要重新配对，待发送的文件会被清除。已收到的文件会保留。") },
             confirmButton = {
                 TextButton(onClick = { model.setTrust(null); forgetting = false }) { Text("忘记") }
             },
@@ -311,7 +323,7 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
             model.recovering -> "正在重连"
             else -> "连接中"
         }
-        Text("$status · ${model.address}", Modifier.weight(1f), color = MaterialTheme.colorScheme.primary)
+        Text("$status · ${if (model.overUsb) "USB" else model.address}", Modifier.weight(1f), color = MaterialTheme.colorScheme.primary)
         TextButton(onClick = model::disconnect, enabled = !model.closing) { Text("断开") }
     }
     if (!ready) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -339,12 +351,29 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
     }
     model.incoming?.let { TransferProgress(it) }
     model.outgoing?.let { TransferProgress(it, model::cancelFile) }
+    QueueRow(model)
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        TextButton(onClick = pick, enabled = !model.closing && model.outgoing == null) { Text("文件") }
+        TextButton(onClick = pick, enabled = !model.closing) { Text("文件") }
         OutlinedTextField(value = model.draft, onValueChange = { model.draft = it },
             modifier = Modifier.weight(1f), maxLines = 4, placeholder = { Text("消息") })
         Button(onClick = model::sendText, enabled = ready && model.draft.isNotBlank()) { Text("发送") }
+    }
+}
+
+@Composable
+private fun QueueRow(model: TransferModel) {
+    val waiting = model.outbound.drop(if (model.outgoing == null) 0 else 1)
+    val summary = buildList {
+        if (waiting.isNotEmpty()) add("待发送 ${waiting.size} 个 · ${safeName(waiting.first().name)}")
+        if (model.sharedText != null) add("有待发送的分享文字")
+        if (model.preparing) add("正在准备文件…")
+    }
+    if (summary.isEmpty()) return
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(summary.joinToString("，"), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = model::clearQueue) { Text("清空") }
     }
 }
 

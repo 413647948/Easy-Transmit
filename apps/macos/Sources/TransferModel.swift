@@ -23,12 +23,14 @@ struct Message: Identifiable {
 final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     static let transferPort: UInt16 = 7357
     static let defaultBind = "0.0.0.0:\(transferPort)"
+    static let maxRecoveries = 6
 
     enum Phase: String {
         case idle = "未连接"
         case starting = "正在启动"
         case listening = "等待对方连接"
         case connecting = "正在连接"
+        case recovering = "连接中断，正在恢复"
         case connected = "已连接"
     }
 
@@ -43,7 +45,14 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     @Published private(set) var receiving: TransferEvent?
     @Published private(set) var cancelling = false
     @Published private(set) var discoveryUnavailable = false
+    // The head of the queue is the file in flight, if any. It stays queued
+    // until the peer confirms it or the user cancels.
+    @Published private(set) var outbound: [URL] = [] {
+        didSet { persistQueue() }
+    }
+    @Published private(set) var usbDevice: String?
     @Published var listen = true
+    @Published var usb = false
     @Published var bindAddress = TransferModel.defaultBind
     @Published var remoteAddress = ""
     @Published var draft = ""
@@ -52,14 +61,19 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private var session: TransferSession?
     private var polling: Task<Void, Never>?
     private var advertisement: NetService?
-    private var outbound: [URL] = []
     private var recoveries = 0
-    private var stopping = false
+    private var recovering = false
+    private var connectedAt = Date()
     private var recovery: Task<Void, Never>?
+    private var recoveryError: String?
+    private var usbLink: UsbLink?
+    private var usbSetup: Task<Void, Never>?
 
     var peer: Device? { devices.first }
     var active: Bool { phase != .idle }
     var connected: Bool { phase == .connected }
+    var waiting: Int { max(0, outbound.count - (sending == nil ? 0 : 1)) }
+    var nextFile: URL? { waiting > 0 ? outbound[outbound.count - waiting] : nil }
 
     func prepare() async {
         guard local == nil else { return }
@@ -89,7 +103,6 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     func select(_ device: Device) {
         guard !active, let local, device.id != local.device.id else { return }
         if peer?.id != device.id {
-            persistQueue()
             messages = History.load(from: local.history, peer: device.id)
             draft = ""
             outbound = Queue.load(from: local.queue, peer: device.id)
@@ -98,17 +111,16 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         local.trusted = devices
     }
 
-    func listenAfterPairing(_ phone: Device) {
+    func listenAfterPairing(_ phone: Device, overUsb: Bool) {
         guard !active, let local, phone.id != local.device.id else { return }
         select(devices.first { $0.id == phone.id } ?? phone)
         listen = true
-        bindAddress = Self.defaultBind
+        usb = overUsb
+        if !overUsb { bindAddress = Self.defaultBind }
         start()
     }
 
     func forget() {
-        recovery?.cancel()
-        recovery = nil
         guard !active, let local, let peer else { return }
         History.remove(from: local.history, peer: peer.id)
         Queue.remove(from: local.queue, peer: peer.id)
@@ -120,15 +132,21 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func start() {
-        guard !active, let local, let peer else { return }
-        stopping = false
-        recovery?.cancel()
-        recovery = nil
+        guard !active else { return }
+        recoveries = 0
+        recovering = false
+        recoveryError = nil
+        open()
+    }
+
+    private func open() {
+        guard let local, let peer else { return }
+        let address = listen ? (usb ? Usb.address : bindAddress) : remoteAddress
         do {
             session = try TransferSession(identityDir: local.identity.path,
                                           peerCertificate: peer.certificate,
                                           inbox: local.inbox.path,
-                                          address: listen ? bindAddress : remoteAddress,
+                                          address: address,
                                           listen: listen)
             phase = listen ? .starting : .connecting
             polling = Task { [weak self] in
@@ -138,45 +156,104 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 }
             }
         } catch {
+            phase = .idle
+            recovering = false
             failure = explanation(error)
         }
     }
 
     func disconnect() {
-        stopping = true
+        guard active else { return }
         recovery?.cancel()
         recovery = nil
-        recoveries = 0
-        endSession(notice: queuedNotice("连接已结束"))
+        recovering = false
+        endSession()
+        append(.notice(queuedNotice("连接已结束")))
     }
 
-    private func endSession(notice: String?) {
+    func shutdown() {
+        disconnect()
+        Usb.flush()
+    }
+
+    private func endSession() {
         stopAdvertising()
         polling?.cancel()
         polling = nil
-        if let path = sending?.value {
-            outbound.insert(URL(fileURLWithPath: path), at: 0)
-        }
+        usbSetup?.cancel()
+        usbSetup = nil
+        Usb.close(usbLink)
+        usbLink = nil
+        usbDevice = nil
         session?.disconnect()
         session = nil
+        // A file the user already cancelled must not come back later.
+        if cancelling, sending != nil, !outbound.isEmpty { outbound.removeFirst() }
         sending = nil
         receiving = nil
         cancelling = false
-        persistQueue()
         phase = .idle
         endpoint = ""
-        if let notice { append(.notice(notice)) }
     }
 
     private func queuedNotice(_ prefix: String) -> String {
-        outbound.isEmpty && sending == nil ? prefix : "\(prefix)。未完成的文件会在下次连接后续传"
+        outbound.isEmpty ? prefix : "\(prefix)。未发完的文件会在下次连接后继续"
+    }
+
+    private func openUsb() {
+        usbSetup = Task { [weak self] in
+            do {
+                let link = try await Usb.open([Self.transferPort])
+                guard let self, !Task.isCancelled else {
+                    Usb.close(link)
+                    return
+                }
+                self.usbLink = link
+                self.usbDevice = link.model()
+                if self.phase == .starting { self.phase = .listening }
+            } catch {
+                guard let self, !Task.isCancelled, !self.connected else { return }
+                self.recoveryError = explanation(error)
+                self.sessionEnded(interrupted: false)
+            }
+        }
+    }
+
+    private func sessionEnded(interrupted: Bool) {
+        let wasConnected = connected
+        // Only a session that held up earns a fresh retry budget, so a fault
+        // that recurs right after every reconnect cannot loop forever.
+        if wasConnected, Date().timeIntervalSince(connectedAt) > 30 { recoveries = 0 }
+        let retry = wasConnected ? interrupted : recovering
+        endSession()
+        guard retry, recoveries < Self.maxRecoveries else {
+            if retry || recoveryError != nil {
+                failure = recoveryError ?? "连接多次中断，请检查网络后重新连接"
+            }
+            recovering = false
+            recoveryError = nil
+            append(.notice(queuedNotice("连接已结束")))
+            return
+        }
+        if !recovering { append(.notice("连接意外中断，正在自动恢复")) }
+        recovering = true
+        recoveryError = nil
+        recoveries += 1
+        phase = .recovering
+        let delay = UInt64(min(1 << (recoveries - 1), 15))
+        recovery = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.recovery = nil
+            self.open()
+        }
     }
 
     // Use only the transfer listener's bound port (including an OS-assigned
     // port for :0). Bonjour advertises an existing socket; it must not bind one.
     private func advertiseListener() {
         stopAdvertising()
-        guard listen, let local, let suffix = endpoint.split(separator: ":").last,
+        guard listen, !usb, let local, let suffix = endpoint.split(separator: ":").last,
               let port = UInt16(suffix), port != 0 else { return }
         let name = "Easy-Transmit-" + local.device.id.prefix(16).lowercased()
         let service = NetService(domain: "local.", type: "_easytransmit._tcp.", name: name, port: Int32(port))
@@ -220,55 +297,47 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             failure = "请先选择已配对的设备"
             return
         }
-        var accepted = 0
-        for url in urls {
-            var directory: ObjCBool = false
-            guard url.isFileURL,
-                  FileManager.default.fileExists(atPath: url.path, isDirectory: &directory),
-                  !directory.boolValue else { continue }
-            outbound.append(url)
-            accepted += 1
-        }
-        if accepted == 0 {
+        let accepted = urls.filter(Queue.isSendable)
+        guard !accepted.isEmpty else {
             failure = "请拖入或选择普通文件，暂不支持文件夹"
             return
         }
-        persistQueue()
-        if connected {
-            pump()
-        } else {
-            append(.notice("已加入待发送，连接后续传或发送"))
-        }
+        outbound.append(contentsOf: accepted)
+        pump()
     }
 
     func cancelFile() {
         guard sending != nil, !cancelling else { return }
         cancelling = true
-        outbound.removeAll()
-        persistQueue()
+        outbound = Array(outbound.prefix(1))
         session?.cancelFile()
     }
 
+    func clearQueue() {
+        outbound = sending == nil ? [] : Array(outbound.prefix(1))
+    }
+
     private func pump() {
-        guard connected, sending == nil, let session, let url = outbound.first else { return }
-        outbound.removeFirst()
-        sending = TransferEvent(kind: "sending", value: url.path, transferred: 0, total: 0)
-        persistQueue()
-        do {
-            try session.sendFile(path: url.path)
-        } catch {
-            sending = nil
-            failure = explanation(error)
-            outbound.insert(url, at: 0)
-            persistQueue()
+        guard connected, sending == nil, let session else { return }
+        while let url = outbound.first {
+            guard Queue.isSendable(url) else {
+                outbound.removeFirst()
+                append(.notice("找不到文件，已跳过：\(url.lastPathComponent)"))
+                continue
+            }
+            do {
+                try session.sendFile(path: url.path)
+                sending = TransferEvent(kind: "sending", value: url.path, transferred: 0, total: 0)
+            } catch {
+                // The link is going down; the file stays queued for the next session.
+            }
+            return
         }
     }
 
     private func persistQueue() {
         guard let local, let peer else { return }
-        var files = outbound
-        if let path = sending?.value { files.insert(URL(fileURLWithPath: path), at: 0) }
-        Queue.save(files, to: local.queue, peer: peer.id)
+        Queue.save(outbound, to: local.queue, peer: peer.id)
     }
 
     private func append(_ content: Message.Content, outgoing: Bool = false) {
@@ -284,36 +353,44 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             guard let event = session?.nextEvent() else { return }
             switch event.kind {
             case "listening":
-                phase = .listening
                 endpoint = event.value
-                refreshAddresses()
-                advertiseListener()
+                if usb {
+                    openUsb()
+                } else {
+                    phase = .listening
+                    refreshAddresses()
+                    advertiseListener()
+                }
             case "connected":
                 stopAdvertising()
                 phase = .connected
-                endpoint = event.value
-                recoveries = 0
+                endpoint = usb ? "USB" : event.value
+                connectedAt = Date()
+                recovering = false
                 append(.notice("已与 \(peer?.name ?? "对方") 建立加密连接"))
                 pump()
             case "text", "sent_text":
                 append(.text(event.value), outgoing: event.kind == "sent_text")
             case "sending":
-                sending = event
+                if sending != nil { sending = event }
             case "receiving":
                 receiving = event
-            case "sent", "cancelled", "rejected":
+            case "sent", "cancelled", "rejected", "failed":
                 sending = nil
                 cancelling = false
+                if !outbound.isEmpty { outbound.removeFirst() }
                 let file = URL(fileURLWithPath: event.value)
-                if event.kind == "sent" {
+                switch event.kind {
+                case "sent":
+                    recoveries = 0
                     append(.file(file), outgoing: true)
-                } else {
-                    let reason = event.kind == "cancelled" ? "已取消发送" : "对方已有同名文件"
-                    append(.notice("\(reason)：\(file.lastPathComponent)"))
+                case "cancelled": append(.notice("已取消发送：\(file.lastPathComponent)"))
+                case "failed": append(.notice("无法读取文件或文件名不受支持，已跳过：\(file.lastPathComponent)"))
+                default: append(.notice("对方已有同名文件：\(file.lastPathComponent)"))
                 }
-                persistQueue()
-                if event.kind != "cancelled" { pump() }
+                pump()
             case "received":
+                recoveries = 0
                 receiving = nil
                 append(.file(URL(fileURLWithPath: event.value)))
             case "peer_cancelled":
@@ -321,23 +398,9 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 append(.notice("对方已取消发送"))
             case "error":
                 stopAdvertising()
-                failure = event.value
+                recoveryError = event.value
             case "closed":
-                let interrupted = phase == .connected && !stopping
-                endSession(notice: interrupted ? nil : queuedNotice("连接已结束"))
-                if interrupted && recoveries < 5 {
-                    recoveries += 1
-                    phase = listen ? .starting : .connecting
-                    append(.notice("连接中断，正在重新连接"))
-                    recovery = Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        guard let self, !self.stopping, !Task.isCancelled else { return }
-                        self.phase = .idle
-                        self.start()
-                    }
-                } else if interrupted {
-                    append(.notice(queuedNotice("连接中断，请重新连接")))
-                }
+                sessionEnded(interrupted: event.value == "interrupted")
                 return
             default:
                 break
