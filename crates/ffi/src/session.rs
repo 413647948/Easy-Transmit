@@ -345,7 +345,7 @@ async fn establish(
                 identity
                     .connect(socket, peer)
                     .await
-                    .context("认证失败，请核对双方配对码")?,
+                    .context("认证失败，请确认两端已互相配对")?,
                 address,
             )
         }
@@ -395,10 +395,7 @@ async fn exchange(
         Event::Receiving(p) => {
             if receiving.is_none() {
                 receiving = Some((Instant::now(), p.total));
-                log::info(
-                    "transfer",
-                    format!("receiving {} bytes from offset {}", p.total, p.transferred),
-                );
+                log::info("transfer", format!("receiving {} bytes", p.total));
             }
             progress(p);
         }

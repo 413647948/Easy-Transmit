@@ -28,7 +28,9 @@ keyPassword=你的密钥密码
 ./scripts/build-android.sh release
 ```
 
-脚本会校验签名并输出 `Easy-Transmit-<版本>-android-arm64.apk`。没有配置密钥库时只生成未签名的 APK，它不能直接安装。调试包和发布包签名不同，切换前要先卸载旧包。
+脚本会校验签名并输出 `Easy-Transmit-<版本>-android-arm64.apk`。没有配置密钥库时只生成未签名的 APK，它不能直接安装。默认的 `debug` 调试包和发布包签名不同，切换前要先卸载旧包。
+
+测试阶段用 `./scripts/build-android.sh preview` 构建可调试、未经 R8 压缩的测试包 `Easy-Transmit-<版本>-android-arm64-debug.apk`。它使用上面配置的同一把密钥，可以和发布包互相覆盖安装并保留配对数据。没有配置密钥时退回本机调试签名；设置 `EASY_TRANSMIT_REQUIRE_SIGNING=1` 可在缺少密钥时直接报错。
 
 ## macOS
 
@@ -63,4 +65,4 @@ EASY_TRANSMIT_NOTARY_PROFILE=easy-transmit \
 
 ## 体积
 
-发布构建对 Rust 启用 LTO 并去除符号，传输、加密和摘要相关的库仍按速度优化。Android 启用 R8 代码和资源压缩，`apps/android/app/proguard-rules.pro` 保留 JNA 和 UniFFI 绑定，因为它们依赖反射。macOS 链接时去除未使用代码和本地符号。CI 要求两端安装包都小于 20 MB。Android ARM64 发布包约 6 MB，调试包约 18 MB。
+发布构建对 Rust 启用 LTO 并去除符号，传输、加密和摘要相关的库仍按速度优化。Android 发布包启用 R8 代码和资源压缩，`apps/android/app/proguard-rules.pro` 保留 JNA 和 UniFFI 绑定，因为它们依赖反射。macOS 链接时去除未使用代码和本地符号。CI 要求两端安装包都小于 20 MB。Android ARM64 发布包约 6 MB，调试包约 18 MB。
