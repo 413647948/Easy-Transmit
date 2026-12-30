@@ -119,6 +119,45 @@ async fn fill(file: &mut File, buffer: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
+enum Ahead {
+    Chunk(Vec<u8>),
+    Done(blake3::Hash),
+}
+
+// Read and hash on a blocking thread while earlier chunks go over the network.
+// The bounded channel caps memory; dropping the receiver stops the thread.
+fn read_ahead(
+    mut file: std::fs::File,
+    mut hash: blake3::Hasher,
+    mut left: u64,
+) -> mpsc::Receiver<Result<Ahead>> {
+    use std::io::Read;
+    let (tx, rx) = mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let mut step = || -> Result<Ahead> {
+            if left == 0 {
+                ensure!(file.read(&mut [0])? == 0, "file grew during transfer");
+                return Ok(Ahead::Done(hash.finalize()));
+            }
+            let mut data = vec![0; left.min(wire::MAX_PAYLOAD as u64) as usize];
+            let n = file.read(&mut data)?;
+            ensure!(n != 0, "file shortened during transfer");
+            data.truncate(n);
+            hash.update(&data);
+            left -= n as u64;
+            Ok(Ahead::Chunk(data))
+        };
+        loop {
+            let item = step();
+            let last = !matches!(item, Ok(Ahead::Chunk(_)));
+            if tx.blocking_send(item).is_err() || last {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 impl Sender {
     pub async fn text(&mut self, text: &str) -> Result<()> {
         self.writer.frame(wire::TEXT, text.as_bytes()).await
@@ -203,28 +242,21 @@ impl Sender {
             _ => bail!("invalid offer response"),
         }
 
-        loop {
+        let mut chunks = read_ahead(file.into_std().await, hash, total - transferred);
+        let digest = loop {
             if let Some(outcome) = self.stopped(cancel).await? {
                 return Ok(outcome);
             }
-            if transferred == total {
-                break;
+            match chunks.recv().await.context("file reader stopped")?? {
+                Ahead::Chunk(data) => {
+                    self.writer.frame(wire::CHUNK, &data).await?;
+                    transferred += data.len() as u64;
+                    progress(Progress { transferred, total });
+                }
+                Ahead::Done(digest) => break digest,
             }
-            let limit = (total - transferred).min(buffer.len() as u64) as usize;
-            let n = fill(&mut file, &mut buffer[..limit]).await?;
-            ensure!(n != 0, "file shortened during transfer");
-            hash.update(&buffer[..n]);
-            self.writer.frame(wire::CHUNK, &buffer[..n]).await?;
-            transferred += n as u64;
-            progress(Progress { transferred, total });
-        }
-        ensure!(
-            file.read(&mut buffer[..1]).await? == 0,
-            "file grew during transfer"
-        );
-        self.writer
-            .frame(wire::FINISH, hash.finalize().as_bytes())
-            .await?;
+        };
+        self.writer.frame(wire::FINISH, digest.as_bytes()).await?;
         ensure!(
             self.response().await?.op == wire::SAVED,
             "file not acknowledged"
