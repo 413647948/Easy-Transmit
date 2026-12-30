@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mode="${1:-debug}"
+case "$mode" in
+  debug|release) ;;
+  *) echo "用法：$0 [debug|release]" >&2; exit 2 ;;
+esac
 export CARGO_TARGET_DIR="$PWD/target"
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 : "${ANDROID_HOME:?请设置 ANDROID_HOME 指向已安装的 Android SDK}"
@@ -31,4 +36,28 @@ mkdir -p "$out"
   "$CARGO_TARGET_DIR/$target/release/libeasy_transmit_ffi.so"
 
 cd apps/android
-./gradlew :app:assembleDebug
+if [[ $mode == debug ]]; then
+  ./gradlew :app:assembleDebug
+  exit 0
+fi
+
+rm -f app/build/outputs/apk/release/*.apk
+./gradlew :app:assembleRelease
+outputs=app/build/outputs/apk/release
+if [[ ! -f $outputs/app-release.apk ]]; then
+  echo "已生成未签名的发布包 apps/android/$outputs/app-release-unsigned.apk" >&2
+  echo "安装前需要签名，见 apps/android/README.md。" >&2
+  if [[ -n ${EASY_TRANSMIT_REQUIRE_SIGNING:-} ]]; then exit 1; fi
+  exit 0
+fi
+
+apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+: "${apksigner:?找不到 apksigner，请安装 Android SDK build-tools}"
+"$apksigner" verify --print-certs "$outputs/app-release.apk"
+version=$(sed -n 's/.*"versionName": *"\([^"]*\)".*/\1/p' "$outputs/output-metadata.json")
+dist="$CARGO_TARGET_DIR/dist"
+mkdir -p "$dist"
+name="Easy-Transmit-$version-android-arm64.apk"
+cp "$outputs/app-release.apk" "$dist/$name"
+(cd "$dist" && shasum -a 256 "$name" > "$name.sha256")
+echo "已生成 target/dist/$name（$(du -h "$dist/$name" | cut -f1)）"

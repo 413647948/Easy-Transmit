@@ -3,3 +3,6 @@
 /inbox/
 **/identity.key
 .DS_Store
+*.p12
+*.p8
+*.mobileprovision

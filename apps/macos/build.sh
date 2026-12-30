@@ -16,8 +16,15 @@ app="$release/Easy-Transmit.app"
 ./scripts/generate-bindings.sh
 cargo build --release --locked -p easy-transmit-ffi --lib
 
+rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp apps/macos/Info.plist "$app/Contents/"
+if [[ -n ${EASY_TRANSMIT_VERSION:-} ]]; then
+    plutil -replace CFBundleShortVersionString -string "$EASY_TRANSMIT_VERSION" "$app/Contents/Info.plist"
+fi
+if [[ -n ${EASY_TRANSMIT_BUILD:-} ]]; then
+    plutil -replace CFBundleVersion -string "$EASY_TRANSMIT_BUILD" "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist"
 xcrun --sdk macosx swiftc -O -swift-version 5 -parse-as-library \
     -target "$(uname -m)-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
@@ -25,8 +32,17 @@ xcrun --sdk macosx swiftc -O -swift-version 5 -parse-as-library \
     -I "$bindings" -Xcc "-fmodule-map-file=$bindings/easy_transmit_ffiFFI.modulemap" \
     apps/macos/Sources/*.swift "$bindings/easy_transmit_ffi.swift" \
     "$release/libeasy_transmit_ffi.a" \
+    -Xlinker -dead_strip \
     -framework Security -framework SystemConfiguration -framework CoreFoundation -liconv \
     -o "$app/Contents/MacOS/Easy-Transmit"
-codesign --force --sign - "$app"
+strip -x "$app/Contents/MacOS/Easy-Transmit"
+
+# Without a Developer ID the app gets an ad-hoc signature for local use.
+if [[ -n ${EASY_TRANSMIT_SIGN_IDENTITY:-} ]]; then
+    codesign --force --options runtime --timestamp \
+        --sign "$EASY_TRANSMIT_SIGN_IDENTITY" "$app"
+else
+    codesign --force --sign - "$app"
+fi
 codesign --verify --strict "$app"
 echo "已生成 $app"
