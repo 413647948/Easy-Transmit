@@ -11,6 +11,8 @@ pub const FINISH: u8 = 7;
 pub const SAVED: u8 = 8;
 pub const CANCEL: u8 = 9;
 pub const RESUME: u8 = 10;
+pub const RESTART: u8 = 11;
+pub const RESUME_LEN: usize = 8 + 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 
 // Fixed header: one-byte opcode, then a big-endian length excluding the header.
@@ -18,8 +20,16 @@ pub async fn write(writer: &mut (impl AsyncWrite + Unpin), op: u8, body: &[u8]) 
     ensure!(body.len() <= MAX_PAYLOAD, "frame too large");
     let mut header = [op; 5];
     header[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    writer.write_all(&header).await?;
-    writer.write_all(body).await?;
+    if body.len() <= 1024 {
+        // One TLS record for small frames such as acknowledgements and text.
+        let mut frame = Vec::with_capacity(header.len() + body.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(body);
+        writer.write_all(&frame).await?;
+    } else {
+        writer.write_all(&header).await?;
+        writer.write_all(body).await?;
+    }
     writer.flush().await?;
     Ok(())
 }

@@ -9,8 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use easy_transmit_core::{CancellationToken, Event, Identity, Outcome, Progress, Sender, Session};
+use anyhow::{Context, Result};
+use easy_transmit_core::{
+    CancellationToken, Event, Identity, Outcome, Progress, Sender, Session, check_source,
+    is_interruption,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     runtime::Builder,
@@ -117,10 +120,16 @@ impl TransferSession {
                 let run = async {
                     let identity = Identity::load(Path::new(&identity_dir))?;
                     let session = tokio::select! {
-                        _ = state.stop.cancelled() => return Ok(()),
+                        _ = state.stop.cancelled() => return Ok(""),
                         result = establish(&state, identity, peer, address, listen) => result?,
                     };
-                    exchange(&state, session, PathBuf::from(inbox), rx).await
+                    match exchange(&state, session, PathBuf::from(inbox), rx).await {
+                        Ok(()) => Ok(""),
+                        Err(_) if state.stop.is_cancelled() => Ok(""),
+                        // The `closed` reason tells the app that retrying makes sense.
+                        Err(error) if is_interruption(&error) => Ok("interrupted"),
+                        Err(error) => Err(error),
+                    }
                 };
                 let result = Builder::new_current_thread()
                     .enable_all()
@@ -128,10 +137,11 @@ impl TransferSession {
                     .map_err(anyhow::Error::from)
                     .and_then(|runtime| runtime.block_on(run));
                 state.connected.store(false, Ordering::Release);
-                if let Err(error) = result {
+                let reason = result.unwrap_or_else(|error| {
                     state.emit(TransferEvent::new("error", format!("{error:#}")));
-                }
-                state.emit(TransferEvent::new("closed", ""));
+                    ""
+                });
+                state.emit(TransferEvent::new("closed", reason));
             })
             .map_err(TransferError::new)?;
         Ok(handle)
@@ -166,7 +176,7 @@ impl TransferSession {
     }
 
     pub fn disconnect(&self) {
-        // Leave an in-flight file unfinished so the receiver can keep a resume point.
+        // An in-flight file is suspended, leaving a resume point on the peer.
         // cancel_file() remains the explicit way to abandon the current transfer.
         self.state.stop.cancel();
     }
@@ -241,9 +251,20 @@ async fn exchange(
         Event::Received(path) => state.emit(TransferEvent::new("received", path.to_string_lossy())),
         Event::Cancelled => state.emit(TransferEvent::new("peer_cancelled", "")),
     });
+    tokio::pin!(receive);
     tokio::select! {
-        result = receive => result,
-        result = send(state, sender, commands) => result,
+        biased;
+        result = &mut receive => result,
+        result = send(state, sender, commands) => match result {
+            // A failed write hides why the peer went away; prefer the reader's reason.
+            Err(error) if is_interruption(&error) => {
+                match timeout(Duration::from_secs(1), &mut receive).await {
+                    Ok(reason) => reason,
+                    Err(_) => Err(error),
+                }
+            }
+            result => result,
+        },
         // A non-responsive peer must not keep the worker alive after disconnect.
         _ = async {
             state.stop.cancelled().await;
@@ -270,18 +291,28 @@ async fn send(
             }
             Command::File(path, cancel) => {
                 let source = Path::new(&path);
-                if !tokio::fs::metadata(source).await?.is_file() {
-                    bail!("不是普通文件");
-                }
-                let outcome = sender
-                    .file(source, &cancel, state.progress("sending", &path))
-                    .await?;
-                state.current_file.lock().unwrap().take();
-                let kind = match outcome {
-                    Outcome::Saved => "sent",
-                    Outcome::Cancelled => "cancelled",
-                    Outcome::AlreadyExists => "rejected",
+                // A missing or unusable source only fails this file.
+                let kind = if check_source(source).is_err() {
+                    "failed"
+                } else {
+                    let suspend = sender.suspend_handle();
+                    let transfer = sender.file(source, &cancel, state.progress("sending", &path));
+                    tokio::pin!(transfer);
+                    let outcome = tokio::select! {
+                        outcome = &mut transfer => outcome?,
+                        _ = state.stop.cancelled() => {
+                            suspend.cancel();
+                            transfer.await?
+                        }
+                    };
+                    match outcome {
+                        Outcome::Saved => "sent",
+                        Outcome::Cancelled => "cancelled",
+                        Outcome::AlreadyExists => "rejected",
+                        Outcome::Suspended => break,
+                    }
                 };
+                state.current_file.lock().unwrap().take();
                 state.emit(TransferEvent::new(kind, path));
             }
         }

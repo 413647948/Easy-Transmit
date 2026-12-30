@@ -1,6 +1,8 @@
 use std::{fs, path::Path};
 
-use easy_transmit_core::{CancellationToken, Event, Identity, Outcome, Session};
+use easy_transmit_core::{
+    CancellationToken, Event, Identity, Outcome, PARTIAL_DIR, Session, is_interruption,
+};
 use tempfile::tempdir;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -117,12 +119,50 @@ async fn concurrent_bidirectional_transfers_and_cancellation() {
     assert_eq!(b_in.read_dir().unwrap().count(), 1);
 }
 
+fn partial_len(inbox: &Path) -> u64 {
+    let mut entries = inbox.join(PARTIAL_DIR).read_dir().unwrap();
+    let len = entries.next().unwrap().unwrap().metadata().unwrap().len();
+    assert!(entries.next().is_none());
+    len
+}
+
+/// Send one file over a fresh connection and return the outcome with the
+/// first progress each side reported.
+async fn resend(
+    dir: &Path,
+    source: &Path,
+    inbox: &Path,
+    suspend_after_first: bool,
+) -> (Outcome, Vec<u64>) {
+    let (a, b) = sessions(dir, false, false).await;
+    let (mut a_tx, a_rx) = a.unwrap().split();
+    let (b_tx, b_rx) = b.unwrap().split();
+    let suspend = a_tx.suspend_handle();
+    let mut seen = Vec::new();
+    let send = async {
+        let outcome = a_tx
+            .file(source, &CancellationToken::new(), |progress| {
+                seen.push(progress.transferred);
+                if suspend_after_first {
+                    suspend.cancel();
+                }
+            })
+            .await?;
+        a_tx.close().await?;
+        b_tx.close().await?;
+        anyhow::Ok(outcome)
+    };
+    let (outcome, _, _) =
+        tokio::try_join!(send, a_rx.run(dir, |_| {}), b_rx.run(inbox, |_| {})).unwrap();
+    (outcome, seen)
+}
+
 #[tokio::test]
 async fn disconnect_keeps_partial_file_and_resume_finishes_it() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("interrupted");
     let inbox = dir.path().join("inbox");
-    let data = vec![42; 2_000_000];
+    let data: Vec<u8> = (0..8_000_000u32).map(|i| (i / 7) as u8).collect();
     fs::write(&source, &data).unwrap();
 
     let (a, b) = sessions(dir.path(), false, false).await;
@@ -146,44 +186,34 @@ async fn disconnect_keeps_partial_file_and_resume_finishes_it() {
             }
         })
     );
-    assert!(result.is_err());
+    assert!(is_interruption(&result.unwrap_err()));
     assert!(!inbox.join("interrupted").exists());
-    let partial = inbox.join(".easy-partial/interrupted");
-    let kept = fs::metadata(&partial).unwrap().len();
+    let kept = partial_len(&inbox);
     assert!(kept > 0 && kept < data.len() as u64);
 
-    let (a, b) = sessions(dir.path(), false, false).await;
-    let (mut a_tx, a_rx) = a.unwrap().split();
-    let (b_tx, b_rx) = b.unwrap().split();
-    let resumed = CancellationToken::new();
-    let mut saw_resume = false;
-    let send = async {
-        let outcome = a_tx
-            .file(&source, &CancellationToken::new(), |progress| {
-                if progress.transferred < progress.total && progress.transferred == kept {
-                    resumed.cancel();
-                }
-            })
-            .await?;
-        assert_eq!(outcome, Outcome::Saved);
-        a_tx.close().await?;
-        b_tx.close().await
-    };
-    tokio::try_join!(
-        send,
-        a_rx.run(dir.path(), |_| {}),
-        b_rx.run(&inbox, |event| {
-            if let Event::Receiving(progress) = event
-                && progress.transferred == kept
-            {
-                saw_resume = true;
-            }
-        })
-    )
-    .unwrap();
-    assert!(saw_resume);
+    let (outcome, seen) = resend(dir.path(), &source, &inbox, false).await;
+    assert_eq!(outcome, Outcome::Saved);
+    assert_eq!(seen[0], kept);
     assert_eq!(fs::read(inbox.join("interrupted")).unwrap(), data);
-    assert!(!partial.exists());
+    assert_eq!(inbox.read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn suspended_transfer_closes_cleanly_and_restarts_if_content_changed() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("edited");
+    let inbox = dir.path().join("inbox");
+    fs::write(&source, vec![1; 1_000_000]).unwrap();
+    let (outcome, _) = resend(dir.path(), &source, &inbox, true).await;
+    assert_eq!(outcome, Outcome::Suspended);
+    let kept = partial_len(&inbox);
+
+    let edited = vec![2; 1_000_000];
+    fs::write(&source, &edited).unwrap();
+    let (outcome, seen) = resend(dir.path(), &source, &inbox, false).await;
+    assert_eq!(outcome, Outcome::Saved);
+    assert_eq!(seen[..2], [kept, 0]);
+    assert_eq!(fs::read(inbox.join("edited")).unwrap(), edited);
 }
 
 #[tokio::test]

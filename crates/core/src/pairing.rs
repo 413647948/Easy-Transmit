@@ -30,7 +30,10 @@ pub struct Identity {
     key: PrivatePkcs8KeyDer<'static>,
 }
 
-pub struct Session(pub(crate) TlsStream<TcpStream>);
+pub struct Session {
+    pub(crate) stream: TlsStream<TcpStream>,
+    pub(crate) peer: String,
+}
 
 /// A certificate proposal is not a transfer session. Only the normal, mutually
 /// authenticated transport can read or write user data.
@@ -149,6 +152,7 @@ impl Identity {
     }
 
     pub async fn accept(&self, socket: TcpStream, peer: &[u8]) -> Result<Session> {
+        tune(&socket)?;
         let provider = Arc::new(aws_lc_rs::default_provider());
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(trust(peer)?), provider.clone())
@@ -163,6 +167,7 @@ impl Identity {
     }
 
     pub async fn connect(&self, socket: TcpStream, peer: &[u8]) -> Result<Session> {
+        tune(&socket)?;
         let mut config =
             ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
                 .with_protocol_versions(&[&TLS13])?
@@ -202,6 +207,19 @@ fn check_peer(state: &tokio_rustls::rustls::CommonState, peer: &[u8], alpn: &[u8
     Ok(())
 }
 
+fn tune(socket: &TcpStream) -> Result<()> {
+    // Acknowledgements are tiny; do not hold them back behind Nagle's algorithm.
+    socket.set_nodelay(true)?;
+    // Notice a vanished network on an idle session within about half a minute.
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15));
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let _ = socket2::SockRef::from(socket).set_tcp_keepalive(&keepalive);
+    Ok(())
+}
+
 async fn handshake(
     tls: impl Future<Output = Result<TlsStream<TcpStream>>>,
     peer: &[u8],
@@ -217,7 +235,10 @@ async fn handshake(
             stream.read_u32().await? == PROTOCOL_VERSION,
             "incompatible protocol version"
         );
-        Ok(Session(stream))
+        Ok(Session {
+            stream,
+            peer: certificate_fingerprint(peer),
+        })
     })
     .await
     .context("pairing timed out")?

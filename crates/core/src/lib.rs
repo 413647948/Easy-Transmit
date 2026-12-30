@@ -3,12 +3,14 @@
 mod file;
 mod pairing;
 mod session;
+mod usb;
 mod wire;
 
-pub use file::{Outcome, Progress};
+pub use file::{Outcome, PARTIAL_DIR, Progress, check_source};
 pub use pairing::{Identity, Session};
-pub use session::{Event, Receiver, Sender};
+pub use session::{Event, Receiver, Sender, is_interruption};
 pub use tokio_util::sync::CancellationToken;
+pub use usb::{UsbDevice, UsbTunnel};
 
 pub const PROTOCOL_VERSION: u32 = 2;
 

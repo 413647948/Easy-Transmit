@@ -5,8 +5,10 @@ use easy_transmit_core::Identity;
 
 mod invitation;
 mod session;
+mod usb;
 pub use invitation::{PairingClient, PairingHost, PairingInfo, parse_invitation};
 pub use session::{TransferEvent, TransferSession};
+pub use usb::UsbLink;
 
 uniffi::setup_scaffolding!();
 

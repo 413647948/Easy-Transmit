@@ -96,3 +96,82 @@ async fn a_rejected_connection_does_not_consume_the_listener() {
     next(&client, "closed").await;
     assert!(client.send_text("offline".into()).is_err());
 }
+
+#[tokio::test]
+async fn sessions_report_interruptions_and_resume_after_reconnecting() {
+    use tokio::net::{TcpListener, TcpStream};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mac = path(root, "mac");
+    let phone = path(root, "phone");
+    let mac_code = local_certificate(mac.clone()).unwrap();
+    let phone_code = local_certificate(phone.clone()).unwrap();
+    let serve = || {
+        TransferSession::new(
+            mac.clone(),
+            phone_code.clone(),
+            path(root, "in"),
+            "127.0.0.1:0".into(),
+            true,
+        )
+        .unwrap()
+    };
+    let dial = |addr: String| {
+        TransferSession::new(
+            phone.clone(),
+            mac_code.clone(),
+            path(root, "out"),
+            addr,
+            false,
+        )
+        .unwrap()
+    };
+    let large = path(root, "large");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(256 << 20)
+        .unwrap();
+
+    // A relay lets the test cut the link in the middle of a transfer.
+    let server = serve();
+    let addr = next(&server, "listening").await.value;
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = dial(relay.local_addr().unwrap().to_string());
+    let (mut down, _) = relay.accept().await.unwrap();
+    let mut up = TcpStream::connect(&addr).await.unwrap();
+    let link = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut down, &mut up).await });
+    next(&client, "connected").await;
+    client.send_file(path(root, "missing")).unwrap();
+    next(&client, "failed").await;
+    client.send_file(large.clone()).unwrap();
+    next(&server, "receiving").await;
+    link.abort();
+    assert_eq!(next(&client, "closed").await.value, "interrupted");
+    assert_eq!(next(&server, "closed").await.value, "interrupted");
+
+    // Hanging up on purpose mid-transfer is a clean close on both sides.
+    let server = serve();
+    let client = dial(next(&server, "listening").await.value);
+    next(&client, "connected").await;
+    client.send_file(large.clone()).unwrap();
+    let resumed = next(&server, "receiving").await.transferred;
+    assert!(resumed > 0);
+    client.disconnect();
+    assert_eq!(next(&client, "closed").await.value, "");
+    assert_eq!(next(&server, "closed").await.value, "");
+    assert!(
+        root.join("in")
+            .join(easy_transmit_core::PARTIAL_DIR)
+            .exists()
+    );
+
+    let server = serve();
+    let client = dial(next(&server, "listening").await.value);
+    next(&client, "connected").await;
+    client.send_file(large).unwrap();
+    assert!(next(&client, "sending").await.transferred >= resumed);
+    client.cancel_file();
+    next(&client, "cancelled").await;
+    next(&server, "peer_cancelled").await;
+    assert_eq!(root.join("in").read_dir().unwrap().count(), 0);
+}

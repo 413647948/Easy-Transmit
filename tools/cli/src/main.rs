@@ -9,7 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use easy_transmit_core::{
-    CancellationToken, Event, Identity, Outcome, Progress, Sender, certificate_fingerprint,
+    CancellationToken, Event, Identity, Outcome, Progress, Sender, Session, UsbTunnel,
+    certificate_fingerprint,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -34,6 +35,16 @@ enum Command {
     Listen {
         #[arg(long, default_value = "127.0.0.1:7357")]
         bind: SocketAddr,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// 通过 USB 数据线和 adb 等待一台已配对的 Android 设备
+    Usb {
+        #[arg(long, default_value_t = 7357, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+        /// 连接了多台设备时指定 adb 序列号
+        #[arg(long)]
+        serial: Option<String>,
         #[command(flatten)]
         options: Options,
     },
@@ -68,6 +79,8 @@ impl Options {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Held until the session ends; dropping it removes the adb mapping.
+    let mut _tunnel = None;
     let (session, inbox) = match Cli::parse().command {
         Command::Init { directory } => {
             let local = Identity::create(&directory)?;
@@ -82,13 +95,26 @@ async fn main() -> Result<()> {
             let (identity, peer) = options.credentials()?;
             let listener = TcpListener::bind(bind).await?;
             println!("等待连接：{}", listener.local_addr()?);
-            loop {
-                let (socket, _) = listener.accept().await?;
-                match identity.accept(socket, &peer).await {
-                    Ok(session) => break (session, options.inbox),
-                    Err(error) => eprintln!("已拒绝连接：{error}"),
-                }
-            }
+            (accept(&listener, &identity, &peer).await?, options.inbox)
+        }
+        Command::Usb {
+            port,
+            serial,
+            options,
+        } => {
+            let (identity, peer) = options.credentials()?;
+            let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+            let tunnel = UsbTunnel::open(serial.as_deref(), &[port])?;
+            println!(
+                "USB 通道已就绪（{}）。请在手机上通过 USB 连接 127.0.0.1:{port}",
+                tunnel.device().model
+            );
+            _tunnel = Some(tunnel);
+            let session = tokio::select! {
+                session = accept(&listener, &identity, &peer) => session?,
+                result = tokio::signal::ctrl_c() => return Ok(result?),
+            };
+            (session, options.inbox)
         }
         Command::Connect { address, options } => {
             let (identity, peer) = options.credentials()?;
@@ -108,6 +134,16 @@ async fn main() -> Result<()> {
             Event::Cancelled => println!("对方已取消发送"),
         }) => result,
         result = send_loop(sender) => result,
+    }
+}
+
+async fn accept(listener: &TcpListener, identity: &Identity, peer: &[u8]) -> Result<Session> {
+    loop {
+        let (socket, _) = listener.accept().await?;
+        match identity.accept(socket, peer).await {
+            Ok(session) => return Ok(session),
+            Err(error) => eprintln!("已拒绝连接：{error}"),
+        }
     }
 }
 
@@ -159,6 +195,7 @@ async fn send_loop(mut sender: Sender) -> Result<()> {
                     Outcome::Saved => println!("对方已校验并保存：{path:?}"),
                     Outcome::Cancelled => println!("已取消发送"),
                     Outcome::AlreadyExists => eprintln!("对方已有同名文件，未覆盖：{path:?}"),
+                    Outcome::Suspended => break,
                 }
             }
             text => sender.text(text).await?,

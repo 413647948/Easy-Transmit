@@ -83,3 +83,61 @@ async fn two_terminals_transfer_and_exit_on_eof() {
     .await
     .expect("CLI round trip timed out");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn usb_command_maps_and_releases_the_adb_port() {
+    use std::os::unix::fs::PermissionsExt;
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let adb = dir.path().join("adb");
+        let log = dir.path().join("adb.log");
+        fs::write(
+            &adb,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1\" = devices ]; then\n  echo 'List of devices attached'\n  echo 'SER1 device usb:1-1 model:Test_Phone'\nfi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&adb, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_easy-transmit"));
+            command
+                .current_dir(dir.path())
+                .env("EASY_TRANSMIT_ADB", &adb)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            command
+        };
+        for name in ["a", "b"] {
+            assert!(cli().args(["init", name]).output().await.unwrap().status.success());
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        let mut server = cli()
+            .args(["usb", "--port", &port, "--identity", "a", "--peer", "b/public.der"])
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        assert!(lines.next_line().await.unwrap().unwrap().contains("Test Phone"));
+        // Stand in for the phone at the far end of the tunnel.
+        let address = format!("127.0.0.1:{port}");
+        let mut client = cli()
+            .args(["connect", &address, "--identity", "b", "--peer", "a/public.der"])
+            .spawn()
+            .unwrap();
+        client.stdin.take().unwrap().write_all(b"/quit\n").await.unwrap();
+        assert!(client.wait().await.unwrap().success());
+        assert!(server.wait().await.unwrap().success());
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains(&format!("-s SER1 reverse tcp:{port} tcp:{port}")));
+        assert!(calls.contains(&format!("-s SER1 reverse --remove tcp:{port}")));
+    })
+    .await
+    .expect("USB round trip timed out");
+}

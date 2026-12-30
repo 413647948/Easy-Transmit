@@ -441,6 +441,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "rcgen",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",
