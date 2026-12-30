@@ -103,7 +103,6 @@ struct ScanPairingSheet: View {
                     Button("拒绝", role: .destructive) { respond(nil) }
                     Button("允许") { respond(phone) }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!checked)
                 case .scanning, .stopped:
                     Button("刷新二维码") { refresh(preferred: address) }
                 default:
