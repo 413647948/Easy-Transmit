@@ -92,7 +92,7 @@ internal object Storage {
 
     // Android/data and Android/obb stay closed even with all-files access.
     private fun visible(dir: File, roots: List<File>): List<File> {
-        val apps = dir.name == "Android" && dir.parentFile in roots
+        val apps = dir.name == "Android" && roots.any { it == dir.parentFile }
         return dir.listFiles().orEmpty().filter {
             !it.name.startsWith(".") && !(apps && (it.name == "data" || it.name == "obb")) &&
                 !Files.isSymbolicLink(it.toPath())

@@ -156,6 +156,13 @@ private fun App(model: TransferModel) {
     LaunchedEffect(needsLan) {
         if (needsLan && !model.asked("lan")) permissions.lan()
     }
+    // Some systems report the return from settings before access takes effect.
+    LaunchedEffect(model.canBrowse) {
+        if (model.canBrowse && chooser && page == Page.Home) {
+            chooser = false
+            page = Page.Browser
+        }
+    }
     LaunchedEffect(page, model.busy, model.trusted, model.canBrowse) {
         if (page == Page.Browser && !model.busy && (!model.trusted || !model.canBrowse)) page = Page.Home
     }
