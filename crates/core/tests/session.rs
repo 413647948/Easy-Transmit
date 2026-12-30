@@ -4,13 +4,21 @@ use easy_transmit_core::{CancellationToken, Event, Identity, Outcome, Session};
 use tempfile::tempdir;
 use tokio::net::{TcpListener, TcpStream};
 
+fn identity(dir: &Path) -> Identity {
+    if dir.exists() {
+        Identity::load(dir).unwrap()
+    } else {
+        Identity::create(dir).unwrap()
+    }
+}
+
 async fn sessions(
     dir: &Path,
     wrong_client: bool,
     wrong_server: bool,
 ) -> (anyhow::Result<Session>, anyhow::Result<Session>) {
-    let alice = Identity::create(&dir.join("alice")).unwrap();
-    let bob = Identity::create(&dir.join("bob")).unwrap();
+    let alice = identity(&dir.join("alice"));
+    let bob = identity(&dir.join("bob"));
     let a = fs::read(dir.join("alice/public.der")).unwrap();
     let b = fs::read(dir.join("bob/public.der")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -110,14 +118,16 @@ async fn concurrent_bidirectional_transfers_and_cancellation() {
 }
 
 #[tokio::test]
-async fn disconnect_discards_partial_file() {
+async fn disconnect_keeps_partial_file_and_resume_finishes_it() {
     let dir = tempdir().unwrap();
+    let source = dir.path().join("interrupted");
+    let inbox = dir.path().join("inbox");
+    let data = vec![42; 2_000_000];
+    fs::write(&source, &data).unwrap();
+
     let (a, b) = sessions(dir.path(), false, false).await;
     let (mut a_tx, a_rx) = a.unwrap().split();
     let (_b_tx, b_rx) = b.unwrap().split();
-    let source = dir.path().join("interrupted");
-    let inbox = dir.path().join("inbox");
-    fs::write(&source, vec![42; 2_000_000]).unwrap();
     let received_chunk = CancellationToken::new();
     let disconnect = async {
         let active = CancellationToken::new();
@@ -137,7 +147,43 @@ async fn disconnect_discards_partial_file() {
         })
     );
     assert!(result.is_err());
-    assert_eq!(inbox.read_dir().unwrap().count(), 0);
+    assert!(!inbox.join("interrupted").exists());
+    let partial = inbox.join(".easy-partial/interrupted");
+    let kept = fs::metadata(&partial).unwrap().len();
+    assert!(kept > 0 && kept < data.len() as u64);
+
+    let (a, b) = sessions(dir.path(), false, false).await;
+    let (mut a_tx, a_rx) = a.unwrap().split();
+    let (b_tx, b_rx) = b.unwrap().split();
+    let resumed = CancellationToken::new();
+    let mut saw_resume = false;
+    let send = async {
+        let outcome = a_tx
+            .file(&source, &CancellationToken::new(), |progress| {
+                if progress.transferred < progress.total && progress.transferred == kept {
+                    resumed.cancel();
+                }
+            })
+            .await?;
+        assert_eq!(outcome, Outcome::Saved);
+        a_tx.close().await?;
+        b_tx.close().await
+    };
+    tokio::try_join!(
+        send,
+        a_rx.run(dir.path(), |_| {}),
+        b_rx.run(&inbox, |event| {
+            if let Event::Receiving(progress) = event
+                && progress.transferred == kept
+            {
+                saw_resume = true;
+            }
+        })
+    )
+    .unwrap();
+    assert!(saw_resume);
+    assert_eq!(fs::read(inbox.join("interrupted")).unwrap(), data);
+    assert!(!partial.exists());
 }
 
 #[tokio::test]

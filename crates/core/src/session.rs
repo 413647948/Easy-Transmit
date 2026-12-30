@@ -16,7 +16,7 @@ use tokio_rustls::TlsStream;
 
 use crate::{
     CancellationToken, Outcome, Progress, Session,
-    file::{Incoming, check_name},
+    file::{Accepted, Incoming, check_name},
     wire,
 };
 
@@ -40,13 +40,13 @@ impl Writer {
 
 pub struct Sender {
     writer: Writer,
-    responses: mpsc::Receiver<u8>,
+    responses: mpsc::Receiver<(u8, Vec<u8>)>,
 }
 
 pub struct Receiver {
     reader: ReadHalf<Stream>,
     writer: Writer,
-    responses: mpsc::Sender<u8>,
+    responses: mpsc::Sender<(u8, Vec<u8>)>,
     body: Vec<u8>,
 }
 
@@ -87,7 +87,7 @@ impl Sender {
         self.writer.frame(wire::CLOSE, &[]).await
     }
 
-    async fn response(&mut self) -> Result<u8> {
+    async fn response(&mut self) -> Result<(u8, Vec<u8>)> {
         timeout(Duration::from_secs(60), self.responses.recv())
             .await
             .context("peer response timed out")?
@@ -113,15 +113,30 @@ impl Sender {
         let total = meta.len();
         let header = [&total.to_be_bytes()[..], name.as_bytes()].concat();
         self.writer.frame(wire::OFFER, &header).await?;
-        match self.response().await? {
-            wire::READY => {}
-            wire::REJECT => return Ok(Outcome::AlreadyExists),
+        let offset = match self.response().await? {
+            (wire::READY, body) if body.is_empty() => 0,
+            (wire::REJECT, body) if body.is_empty() => return Ok(Outcome::AlreadyExists),
+            (wire::RESUME, body) if body.len() == 8 => {
+                let offset = u64::from_be_bytes(body.try_into().unwrap());
+                ensure!(offset <= total, "invalid resume offset");
+                offset
+            }
             _ => bail!("invalid offer response"),
-        }
+        };
 
         let mut hash = blake3::Hasher::new();
         let mut buffer = vec![0; wire::MAX_PAYLOAD];
         let mut transferred = 0;
+        while transferred < offset {
+            let limit = (offset - transferred).min(buffer.len() as u64) as usize;
+            let n = file.read(&mut buffer[..limit]).await?;
+            ensure!(n != 0, "file shortened during transfer");
+            hash.update(&buffer[..n]);
+            transferred += n as u64;
+        }
+        if offset > 0 {
+            progress(Progress { transferred, total });
+        }
         loop {
             if cancel.is_cancelled() {
                 self.writer.frame(wire::CANCEL, &[]).await?;
@@ -146,7 +161,7 @@ impl Sender {
             .frame(wire::FINISH, hash.finalize().as_bytes())
             .await?;
         ensure!(
-            self.response().await? == wire::SAVED,
+            matches!(self.response().await?, (wire::SAVED, body) if body.is_empty()),
             "file not acknowledged"
         );
         Ok(Outcome::Saved)
@@ -157,28 +172,69 @@ impl Receiver {
     /// Drive this loop continuously. On error, discard both halves of the session.
     pub async fn run(mut self, inbox: &Path, mut on_event: impl FnMut(Event)) -> Result<()> {
         let mut incoming = None;
+        let result = self.drive(inbox, &mut incoming, &mut on_event).await;
+        if result.is_err()
+            && let Some(file) = incoming.as_mut()
+        {
+            let _ = file.park().await;
+        }
+        result
+    }
+
+    async fn drive(
+        &mut self,
+        inbox: &Path,
+        incoming: &mut Option<Incoming>,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<()> {
         loop {
             let op = wire::read(&mut self.reader, &mut self.body).await?;
             match op {
                 wire::TEXT => on_event(Event::Text(std::str::from_utf8(&self.body)?.to_owned())),
                 wire::CLOSE if self.body.is_empty() && incoming.is_none() => return Ok(()),
+                wire::CLOSE if self.body.is_empty() => bail!("closed during transfer"),
                 wire::READY | wire::REJECT | wire::SAVED if self.body.is_empty() => {
                     self.responses
-                        .try_send(op)
+                        .try_send((op, Vec::new()))
+                        .context("unexpected file response")?;
+                }
+                wire::RESUME if self.body.len() == 8 => {
+                    self.responses
+                        .try_send((op, self.body.clone()))
                         .context("unexpected file response")?;
                 }
                 wire::OFFER if incoming.is_none() => {
-                    incoming = Incoming::offer(inbox, &self.body).await?;
-                    let reply = if incoming.is_some() {
-                        wire::READY
-                    } else {
-                        wire::REJECT
-                    };
-                    self.writer.frame(reply, &[]).await?;
+                    match Incoming::offer(inbox, &self.body).await? {
+                        Some(Accepted {
+                            incoming: file,
+                            offset: 0,
+                        }) => {
+                            *incoming = Some(file);
+                            self.writer.frame(wire::READY, &[]).await?;
+                        }
+                        Some(Accepted {
+                            incoming: file,
+                            offset,
+                        }) => {
+                            let progress = file.progress();
+                            *incoming = Some(file);
+                            self.writer
+                                .frame(wire::RESUME, &offset.to_be_bytes())
+                                .await?;
+                            on_event(Event::Receiving(progress));
+                        }
+                        None => self.writer.frame(wire::REJECT, &[]).await?,
+                    }
                 }
                 wire::CHUNK => {
                     let file = incoming.as_mut().context("unexpected chunk")?;
-                    on_event(Event::Receiving(file.chunk(&self.body).await?));
+                    match file.chunk(&self.body).await {
+                        Ok(progress) => on_event(Event::Receiving(progress)),
+                        Err(error) => {
+                            incoming.take().unwrap().discard().await;
+                            return Err(error);
+                        }
+                    }
                 }
                 wire::FINISH => {
                     let file = incoming.take().context("unexpected finish")?;
@@ -187,10 +243,19 @@ impl Receiver {
                     on_event(Event::Received(path));
                 }
                 wire::CANCEL if self.body.is_empty() => {
-                    drop(incoming.take().context("unexpected cancellation")?);
+                    incoming
+                        .take()
+                        .context("unexpected cancellation")?
+                        .discard()
+                        .await;
                     on_event(Event::Cancelled);
                 }
-                _ => bail!("invalid frame: {op}"),
+                _ => {
+                    if let Some(file) = incoming.take() {
+                        file.discard().await;
+                    }
+                    bail!("invalid frame: {op}");
+                }
             }
         }
     }

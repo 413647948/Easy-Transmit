@@ -166,7 +166,8 @@ impl TransferSession {
     }
 
     pub fn disconnect(&self) {
-        self.cancel_file();
+        // Leave an in-flight file unfinished so the receiver can keep a resume point.
+        // cancel_file() remains the explicit way to abandon the current transfer.
         self.state.stop.cancel();
     }
 }

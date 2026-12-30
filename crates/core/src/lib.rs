@@ -10,7 +10,7 @@ pub use pairing::{Identity, Session};
 pub use session::{Event, Receiver, Sender};
 pub use tokio_util::sync::CancellationToken;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Compare this value on the two devices before trusting a public certificate.
 pub fn certificate_fingerprint(der: &[u8]) -> String {
