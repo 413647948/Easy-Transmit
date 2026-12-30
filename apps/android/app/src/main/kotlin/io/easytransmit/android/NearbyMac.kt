@@ -45,6 +45,7 @@ private fun isLocalIpv4(host: String): Boolean {
 // Cellular, VPN and other internal interfaces never match.
 private val lanInterface = Regex("""^(wlan|swlan|softap|ap|wigig|wifi|ml_|p2p|rndis|ncm|usb|eth|bt-pan|bridge|br)[\w.-]*$""")
 private val tetherOnly = Regex("""^(swlan|softap|ap|rndis|ncm|usb|bt-pan)[\w.-]*$""")
+private val otherInterface = Regex("""^(lo|rmnet|r_rmnet|rev_rmnet|ccmni|ccinet|v4-|clat|seth|sipa|wwan|pdp|radio|umts|gprs|tun|tap|ppp|ipsec|xfrm|wg|ifb|dummy|sit|gre|erspan|ip6|ip_vti|bond|docker|veth|oem|epdg|vowifi).*""")
 
 /**
  * Classify an interface. `upstream` holds the interfaces of networks the phone
@@ -52,7 +53,12 @@ private val tetherOnly = Regex("""^(swlan|softap|ap|rndis|ncm|usb|bt-pan)[\w.-]*
  * that set is one the phone serves, such as the system hotspot.
  */
 internal fun classify(name: String, host: String, prefix: Int, upstream: Set<String>?): LocalNetwork? {
-    if (!lanInterface.matches(name) || !isLocalIpv4(host) || prefix !in 8..30) return null
+    if (!isLocalIpv4(host) || prefix !in 8..30) return null
+    if (!lanInterface.matches(name)) {
+        // Vendors rename the hotspot interface; accept an unfamiliar one the phone did not join.
+        val unfamiliar = upstream != null && name !in upstream && !otherInterface.matches(name) && prefix >= 16
+        return if (unfamiliar) LocalNetwork(host, prefix, true) else null
+    }
     val shared = tetherOnly.matches(name) || (upstream != null && name !in upstream && !name.startsWith("eth"))
     return LocalNetwork(host, prefix, shared)
 }

@@ -316,10 +316,11 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun stopSearch() {
-        search?.cancel()
+        val running = search
         search = null
         attempt?.disconnect()
         attempt = null
+        running?.cancel()
         searching = false
     }
 
@@ -353,10 +354,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                         // Scan the phone's own hotspot often and shared Wi-Fi rarely.
-                        val sweep = current.filter { if (it.shared) misses < 5 || misses % 3 == 0 else misses % 8 == 0 }
-                        val known = (browsed + address).filter { it.isNotBlank() && !isLoopback(it) }
-                            .sortedByDescending { candidate -> current.any { it.contains(candidate) } }
-                            .distinct()
+                        val sweep = current.filter { if (it.shared) misses < 5 || misses % 3 == 0 else misses == 2 || misses % 8 == 0 }
+                        // An address from another network rarely answers; retry it now and then.
+                        val known = (browsed + address).filter { it.isNotBlank() && !isLoopback(it) }.distinct()
+                            .filter { candidate -> misses % 4 == 0 || current.any { it.contains(candidate) } }
                         wake.tryReceive()
                         val handle = TransferSession.discover(
                             files.identity.path, peerCode, files.inbox.path,
@@ -366,6 +367,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                         val first = try {
                             awaitEvent(handle)
                         } catch (e: CancellationException) {
+                            if (attempt === handle) attempt = null
                             handle.disconnect()
                             handle.close()
                             throw e

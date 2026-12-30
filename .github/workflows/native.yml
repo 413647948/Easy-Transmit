@@ -27,6 +27,7 @@ jobs:
           rustup target add aarch64-linux-android
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           ./scripts/build-android.sh release
+          apps/android/gradlew -p apps/android :app:testDebugUnitTest
           apk=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
           unzip -t "$apk" lib/arm64-v8a/libeasy_transmit_ffi.so
           unzip -t "$apk" lib/arm64-v8a/libjnidispatch.so

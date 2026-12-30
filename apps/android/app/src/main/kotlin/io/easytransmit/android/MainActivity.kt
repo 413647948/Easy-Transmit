@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts.RequestPermissi
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,9 +38,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -201,6 +203,7 @@ private fun Card(modifier: Modifier = Modifier, content: @Composable ColumnScope
 private fun Field(
     value: String, onChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier,
     maxLines: Int = 1, enabled: Boolean = true, keyboard: KeyboardType = KeyboardType.Text,
+    fill: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
     trailing: (@Composable () -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
@@ -212,7 +215,7 @@ private fun Field(
         keyboardOptions = KeyboardOptions(keyboardType = keyboard),
         decorationBox = { inner ->
             Row(
-                Modifier.background(colors.surfaceContainerHigh, RoundedCornerShape(20.dp))
+                Modifier.background(fill, RoundedCornerShape(20.dp))
                     .heightIn(min = 40.dp).padding(start = 16.dp, end = if (trailing == null) 16.dp else 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -228,9 +231,11 @@ private fun Field(
 }
 
 @Composable
-private fun AddressField(model: TransferModel, modifier: Modifier = Modifier) {
+private fun AddressField(
+    model: TransferModel, fill: Color = MaterialTheme.colorScheme.surfaceContainerHigh
+) {
     Field(model.address, { model.address = it.take(80) }, "Mac 地址，如 192.168.43.20",
-        modifier.widthIn(max = 320.dp).fillMaxWidth(), keyboard = KeyboardType.Uri)
+        Modifier.widthIn(max = 320.dp).fillMaxWidth(), keyboard = KeyboardType.Uri, fill = fill)
 }
 
 @Composable
@@ -368,13 +373,13 @@ private fun ConnectionBar(model: TransferModel) {
     var forgetting by rememberSaveable { mutableStateOf(false) }
     val status = when {
         model.closing -> "正在断开"
-        ready -> if (model.overUsb) "已通过 USB 连接" else if (onHotspot) "已通过本机热点连接" else "已连接"
+        ready -> if (model.overUsb) "已通过 USB 连接" else "已连接"
         model.recovering -> "正在重连"
         model.active -> "正在连接"
         !model.lanAllowed -> "需要局域网权限"
         model.paused -> "已断开"
         model.networks.isEmpty() -> "等待网络"
-        hotspot -> "正在本机热点中查找"
+        hotspot -> "正在热点中查找"
         else -> "正在查找"
     }
     val dot = when {
@@ -392,7 +397,8 @@ private fun ConnectionBar(model: TransferModel) {
                     Glyph(R.drawable.ic_laptop, null, 18.dp, MaterialTheme.colorScheme.onPrimaryContainer)
                 }
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                    Text("我的 Mac", style = MaterialTheme.typography.titleSmall)
+                    Text(if (ready && onHotspot && !model.overUsb) "我的 Mac · 本机热点" else "我的 Mac",
+                        style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(7.dp).background(dot, CircleShape))
                         Text(status, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodySmall,
@@ -431,7 +437,7 @@ private fun ConnectionBar(model: TransferModel) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Hint("填写 Mac 窗口左侧显示的地址，默认端口为 7357。")
-                    AddressField(model)
+                    AddressField(model, MaterialTheme.colorScheme.surfaceContainer)
                 }
             },
             confirmButton = {
@@ -535,8 +541,9 @@ private fun ColumnScope.Conversation(model: TransferModel, pick: () -> Unit, exp
                         Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
                             SelectionContainer { Text(message.text, style = MaterialTheme.typography.bodyMedium) }
                             message.file?.let { file ->
-                                TextButton(onClick = { export(file) }, enabled = !model.exporting,
-                                    contentPadding = PaddingValues(0.dp)) { Text("导出到系统") }
+                                Text("导出到系统", Modifier.clickable(enabled = !model.exporting, role = Role.Button) { export(file) }
+                                    .padding(top = 8.dp, bottom = 2.dp),
+                                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
