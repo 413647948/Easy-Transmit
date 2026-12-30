@@ -7,7 +7,6 @@ struct Conversation: View {
     let local: LocalSetup
     @State private var choosingFile = false
     @State private var scanning = false
-    @State private var settings = false
     @State private var pairAfterSettings = false
     @State private var dropping = false
 
@@ -36,12 +35,15 @@ struct Conversation: View {
                 } label: {
                     Label("收件箱", systemImage: "tray")
                 }
+                Button(action: confirmCleanup) {
+                    Label("清理", systemImage: "trash")
+                }
+                .help("清理聊天记录")
                 Button {
-                    settings = true
+                    model.showSettings = true
                 } label: {
                     Label("设置", systemImage: "gearshape")
                 }
-                .keyboardShortcut(",")
             }
             .padding(18)
             if let problem = model.problem {
@@ -78,8 +80,7 @@ struct Conversation: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
             }
-            Divider()
-            composer.padding(16)
+            composer.padding(.horizontal, 16).padding(.vertical, 12)
         }
         .background(Color(nsColor: .textBackgroundColor))
         .overlay {
@@ -102,7 +103,7 @@ struct Conversation: View {
             ScanPairingSheet(local: local, preferUsb: model.usb, port: model.port,
                              confirm: model.listenAfterPairing)
         }
-        .sheet(isPresented: $settings, onDismiss: {
+        .sheet(isPresented: $model.showSettings, onDismiss: {
             if pairAfterSettings {
                 pairAfterSettings = false
                 startPairing()
@@ -123,7 +124,7 @@ struct Conversation: View {
     }
 
     private var welcomeHint: String {
-        if model.connected { return "可以把文件拖进这个窗口发送，一次可拖入多个普通文件。" }
+        if model.connected { return "把文件拖进这个窗口、程序坞图标或屏幕顶部，即可发送到手机。" }
         let how = model.usb ? "请在手机的「设置 → 高级设置」里点「通过 USB 连接」。" :
             "让 Mac 连上手机热点或同一个 Wi-Fi，在手机上打开 Easy-Transmit 就会自动连接。"
         return how + "现在也可以先把文件拖进来排队。"
@@ -192,12 +193,7 @@ struct Conversation: View {
     }
 
     private var composer: some View {
-        HStack(spacing: 12) {
-            Button {
-                choosingFile = true
-            } label: {
-                Label(model.connected ? "发送文件" : "添加待发送文件", systemImage: "paperclip")
-            }
+        Composer(model: model) { choosingFile = true }
             .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data],
                           allowsMultipleSelection: true) { result in
                 switch result {
@@ -207,16 +203,36 @@ struct Conversation: View {
                     model.failure = explanation(error)
                 }
             }
-            TextField(model.connected ? "输入消息" : "连接后即可发送消息", text: $model.draft)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(model.sendText)
-                .disabled(!model.connected)
-            Button("发送", action: model.sendText)
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.connected || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private func confirmCleanup() {
+        let files = model.inboxFiles()
+        let alert = NSAlert()
+        alert.messageText = "清理聊天记录？"
+        alert.informativeText = "只清理这台 Mac 上与当前设备的记录，手机上的记录不受影响。"
+        let clear = alert.addButton(withTitle: "清理")
+        clear.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+        if !files.isEmpty {
+            let total = files.reduce(0) { sum, url in
+                sum + ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+            let size = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
+            alert.informativeText += "已收到的文件默认保留在收件箱。"
+            alert.showsSuppressionButton = true
+            alert.suppressionButton?.title = "同时把收件箱里的 \(files.count) 个文件（\(size)）移到废纸篓"
+            alert.suppressionButton?.state = .off
         }
-        .controlSize(.large)
-        .disabled(model.peer == nil)
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .alertFirstButtonReturn else { return }
+            let trash = !files.isEmpty && alert.suppressionButton?.state == .on
+            withAnimation(.easeOut(duration: 0.2)) { model.clearHistory(trashInbox: trash) }
+        }
+        if let window = NSApp.keyWindow {
+            alert.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
     }
 }
 
@@ -233,8 +249,8 @@ private struct MessageRow: View {
                 bubble
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(message.outgoing ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: 12))
+                    .background(message.outgoing ? Theme.bubble : Theme.fill,
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 if !message.outgoing { Spacer(minLength: 50) }
             }
         }

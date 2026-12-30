@@ -38,6 +38,12 @@ struct SettingsSheet: View {
                             pair()
                         }
                     }
+                    section("灵动岛") {
+                        Toggle("在屏幕顶部显示灵动岛", isOn: $model.islandEnabled)
+                        Text("收到消息或传输文件时在屏幕顶部提示，把文件拖到那里即可发送到手机。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     section("诊断") {
                         Text("日志记录查找设备、连接和传输的步骤与错误，不包含聊天内容、文件内容和密钥。")
                             .font(.caption).foregroundStyle(.secondary)

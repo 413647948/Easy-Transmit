@@ -20,6 +20,16 @@ struct Message: Identifiable {
     let outgoing: Bool
 }
 
+/// Things worth announcing outside the main window.
+enum Activity {
+    case connected
+    case text(String)
+    case received(URL)
+    case sent(URL)
+    case queued(Int)
+    case problem(String)
+}
+
 @MainActor
 final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     static let transferPort: UInt16 = 7357
@@ -56,6 +66,13 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     @Published var bindAddress = TransferModel.defaultBind
     @Published var draft = ""
     @Published var failure: String?
+    @Published var showSettings = false
+    @Published var islandEnabled = UserDefaults.standard.object(forKey: "island") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(islandEnabled, forKey: "island") }
+    }
+    let activity = PassthroughSubject<Activity, Never>()
+    private var preparing = false
+    private var early: [URL] = []
 
     private var session: TransferSession?
     private var polling: Task<Void, Never>?
@@ -84,7 +101,9 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func prepare() async {
-        guard local == nil else { return }
+        guard local == nil, !preparing else { return }
+        preparing = true
+        defer { preparing = false }
         setupError = nil
         Diagnostics.info("app", "started \(Diagnostics.header)")
         do {
@@ -101,6 +120,11 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             refreshAddresses()
             watchNetwork()
             resume()
+            if !early.isEmpty {
+                let files = early
+                early = []
+                deliver(files)
+            }
         } catch {
             Diagnostics.warn("app", "setup failed: \(error)")
             setupError = explanation(error)
@@ -388,6 +412,55 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         }
     }
 
+    /// Files dropped on the Dock icon or the island, possibly before setup finished.
+    func deliver(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard local != nil else {
+            early += urls
+            return
+        }
+        guard peer != nil else {
+            activity.send(.problem("请先配对手机"))
+            return
+        }
+        let count = urls.filter(Queue.isSendable).count
+        guard count > 0 else {
+            activity.send(.problem("暂不支持发送文件夹"))
+            return
+        }
+        if !connected { activity.send(.queued(count)) }
+        sendFiles(urls)
+    }
+
+    /// Received files still in the inbox, including those older than the history.
+    func inboxFiles() -> [URL] {
+        guard let local else { return [] }
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: local.inbox, includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles])) ?? []
+        return items.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+    }
+
+    func clearHistory(trashInbox: Bool) {
+        guard let local else { return }
+        Diagnostics.info("app", "cleared history trashInbox=\(trashInbox)")
+        if let peer {
+            messages = []
+            History.remove(from: local.history, peer: peer.id)
+        }
+        guard trashInbox else { return }
+        var failed = 0
+        for file in inboxFiles() {
+            do {
+                try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+            } catch {
+                failed += 1
+                Diagnostics.warn("storage", "cannot trash inbox file: \((error as NSError).code)")
+            }
+        }
+        if failed > 0 { failure = "有 \(failed) 个文件无法移到废纸篓" }
+    }
+
     func sendFile(_ url: URL) {
         sendFiles([url])
     }
@@ -473,9 +546,11 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 problem = nil
                 connectedAt = Date()
                 append(.notice("已与 \(peer?.name ?? "对方") 建立加密连接"))
+                activity.send(.connected)
                 pump()
             case "text", "sent_text":
                 append(.text(event.value), outgoing: event.kind == "sent_text")
+                if event.kind == "text" { activity.send(.text(event.value)) }
             case "sending":
                 if sending != nil { sending = event }
             case "receiving":
@@ -489,15 +564,21 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 case "sent":
                     failures = 0
                     append(.file(file), outgoing: true)
+                    activity.send(.sent(file))
                 case "cancelled": append(.notice("已取消发送：\(file.lastPathComponent)"))
-                case "failed": append(.notice("无法读取文件或文件名不受支持，已跳过：\(file.lastPathComponent)"))
-                default: append(.notice("对方已有同名文件：\(file.lastPathComponent)"))
+                case "failed":
+                    append(.notice("无法读取文件或文件名不受支持，已跳过：\(file.lastPathComponent)"))
+                    activity.send(.problem("无法读取文件，已跳过"))
+                default:
+                    append(.notice("对方已有同名文件：\(file.lastPathComponent)"))
+                    activity.send(.problem("对方已有同名文件"))
                 }
                 pump()
             case "received":
                 failures = 0
                 receiving = nil
                 append(.file(URL(fileURLWithPath: event.value)))
+                activity.send(.received(URL(fileURLWithPath: event.value)))
             case "peer_cancelled":
                 receiving = nil
                 append(.notice("对方已取消发送"))
