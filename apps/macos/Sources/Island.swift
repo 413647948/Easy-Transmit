@@ -129,8 +129,10 @@ private final class DropView: NSView {
     override func draggingEnded(_ sender: NSDraggingInfo) { onTarget?(false) }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let urls = files(sender)
-        onTarget?(false)
-        guard !urls.isEmpty else { return false }
+        guard !urls.isEmpty else {
+            onTarget?(false)
+            return false
+        }
         onDrop?(urls)
         return true
     }
@@ -154,6 +156,7 @@ final class IslandController {
     private var sentBatch = 0
     private var lastSent = ""
     private var batchEnds: Date?
+    private var holdDrop: Date?
 
     init(model: TransferModel, open: @escaping () -> Void) {
         self.model = model
@@ -182,15 +185,18 @@ final class IslandController {
         drop.addSubview(host)
         panel.contentView = drop
         drop.onTarget = { [weak self] on in
-            guard let self, self.state.targeted != on else { return }
+            guard let self, self.holdDrop == nil, self.state.targeted != on else { return }
             withAnimation(IslandMotion.quick) { self.state.targeted = on }
             if on { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         }
         drop.onDrop = { [weak self] urls in
             guard let self else { return }
             Diagnostics.info("transfer", "island received \(urls.count) dropped files")
-            self.endDrag()
             self.model.deliver(urls)
+            // Let a quick send go straight to its result instead of dipping through compact.
+            if self.model.sending != nil { self.holdDrop = Date().addingTimeInterval(0.6) }
+            self.endDrag()
+            self.refresh()
         }
 
         model.activity.sink { [weak self] in self?.handle($0) }.store(in: &observers)
@@ -216,7 +222,9 @@ final class IslandController {
         switch activity {
         case .connected:
             // The window already says so when it is in front.
-            guard !NSApp.isActive, state.notice == nil else { return }
+            // Closing the window leaves the app active, so check for the window itself.
+            let visible = NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
+            guard !visible, state.notice == nil else { return }
             show(IslandNotice(kind: .connected, title: "已连接", detail: peer))
         case .text(let text):
             let flat = String(text.prefix(300)).replacingOccurrences(of: "\n", with: " ")
@@ -231,6 +239,12 @@ final class IslandController {
             lastSent = url.lastPathComponent
             batchEnds = Date().addingTimeInterval(0.4)
             startTicking()
+            if holdDrop != nil, model.outbound.isEmpty {
+                finishBatch()
+            } else {
+                // The transfer was cleared just before this; keep the island up for the result.
+                refresh()
+            }
         case .queued(let count):
             show(IslandNotice(kind: .queued, title: "已加入待发送", detail: "\(count) 个文件将在手机连接后发送"))
         case .problem(let text):
@@ -280,6 +294,8 @@ final class IslandController {
         expiry = nil
         batchEnds = nil
         sentBatch = 0
+        holdDrop = nil
+        state.targeted = false
         endDrag()
         apply(.hidden)
     }
@@ -291,9 +307,25 @@ final class IslandController {
         if !model.islandEnabled { mode = .hidden }
         else if state.dragging { mode = nearDrop || state.targeted ? .drop : .compact }
         else if state.notice != nil { mode = .expanded }
+        else if holdDrop != nil { mode = .drop }
         else if state.transfer != nil || batchEnds != nil { mode = .compact }
         else { mode = .hidden }
+        if mode != .drop {
+            holdDrop = nil
+            if state.targeted, !state.dragging { withAnimation(IslandMotion.collapse) { state.targeted = false } }
+        }
         apply(mode)
+    }
+
+    private func finishBatch() {
+        batchEnds = nil
+        let title = sentBatch == 1 ? "已发送" : "已发送 \(sentBatch) 个文件"
+        sentBatch = 0
+        if state.notice == nil || state.notice?.kind == .queued || state.notice?.kind == .connected {
+            show(IslandNotice(kind: .sent, title: title, detail: lastSent))
+        } else {
+            refresh()
+        }
     }
 
     private func apply(_ mode: IslandMode) {
@@ -388,18 +420,15 @@ final class IslandController {
         }
 
         if let expiry, now >= expiry { dismissNotice() }
+        if let holdDrop, now >= holdDrop {
+            self.holdDrop = nil
+            refresh()
+        }
         if let batchEnds, now >= batchEnds {
             if state.transfer?.outgoing == true {
                 self.batchEnds = now.addingTimeInterval(0.4)
             } else {
-                self.batchEnds = nil
-                let title = sentBatch == 1 ? "已发送" : "已发送 \(sentBatch) 个文件"
-                sentBatch = 0
-                if state.notice == nil || state.notice?.kind == .queued || state.notice?.kind == .connected {
-                    show(IslandNotice(kind: .sent, title: title, detail: lastSent))
-                } else {
-                    refresh()
-                }
+                finishBatch()
             }
         }
         if let hideAt, now >= hideAt {
@@ -442,7 +471,7 @@ final class IslandController {
         dragCount = NSPasteboard(name: .drag).changeCount
         withAnimation(IslandMotion.collapse) {
             state.dragging = false
-            state.targeted = false
+            if holdDrop == nil { state.targeted = false }
         }
         refresh()
     }
