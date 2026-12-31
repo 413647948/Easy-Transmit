@@ -15,6 +15,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.core.view.WindowCompat
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
@@ -32,6 +34,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +59,22 @@ class MainActivity : ComponentActivity() {
         consumeShare()
         enableEdgeToEdge()
         window.decorView.setOnDragListener { _, event -> onDrag(event) }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            registerForActivityResult(RequestPermission()) {}.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
         setContent {
-            val colors = if (isSystemInDarkTheme()) {
+            val dark = isSystemInDarkTheme()
+            val view = LocalView.current
+            SideEffect {
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
+            val colors = if (dark) {
                 darkColorScheme(primary = Color(0xff73dfca), secondaryContainer = Color(0xff24413c),
                     onSecondaryContainer = Color(0xffc4ece3), onPrimary = Color(0xff00382f),
                     primaryContainer = Color(0xff124e46), onPrimaryContainer = Color(0xffb2f6e7),

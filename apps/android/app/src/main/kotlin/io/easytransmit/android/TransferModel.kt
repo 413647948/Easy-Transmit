@@ -83,6 +83,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     var lanAllowed by mutableStateOf(lanPermitted(app))
         private set
     private var foreground = false
+    private var keepAlive = false
     private var search: Job? = null
     private var attempt: TransferSession? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -350,6 +351,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     fun forget() {
         if (busy || !trusted || localCode.isEmpty()) return
         Diagnostics.info("app", "forgot device ${peerPrint.take(8)}")
+        releaseLink()
         stopSearch()
         browsed = emptyList()
         viewModelScope.launch {
@@ -461,7 +463,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             refreshPermissions()
             resumeSearch()
             wake.trySend(Unit)
-        } else stopSearch()
+        } else if (!keepAlive) stopSearch()
     }
 
     fun reconnect() {
@@ -496,7 +498,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     // Keep looking for the paired Mac while the app is visible, so that
     // opening it on the phone's hotspot or a shared Wi-Fi is enough.
     private fun resumeSearch(pause: Long = 0) {
-        if (!foreground || !trusted || active || busy || paused || !lanAllowed || search != null) return
+        if ((!foreground && !keepAlive) || !trusted || active || busy || paused || !lanAllowed || search != null) return
         searching = true
         val peer = peerPrint
         search = viewModelScope.launch {
@@ -614,6 +616,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
         stopSearch()
         paused = false
+        keepLink()
         if (usb) {
             // Keep the remembered LAN address for the next wireless connection.
             if (isLoopback(address)) address = ""
@@ -730,6 +733,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         Diagnostics.info("app", "disconnect requested")
         paused = true
         closing = true
+        releaseLink()
         if (recovering) notice = null
         session?.disconnect()
     }
@@ -746,7 +750,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 flushShare()
                 publishClipboard()
             }
-            "text", "sent_text" -> append(Message(event.value, event.kind == "sent_text"))
+            "text", "sent_text" -> {
+                append(Message(event.value, event.kind == "sent_text"))
+                if (event.kind == "text" && !foreground) {
+                    val flat = event.value.replace('\n', ' ').take(300)
+                    Notices.message(getApplication(), "我的 Mac", flat, "打开")
+                }
+            }
             "clipboard" -> applyClipboard(event.value)
             "sending" -> if (outgoing != null) outgoing = Progress(
                 "正在发送 · ${safeName(File(event.value).name)}", event.transferred, event.total
@@ -774,6 +784,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 val name = files.receivedName(event.value)
                 inbox.add(0, name)
                 append(Message("已收到 · ${safeName(name)}", false, name))
+                if (!foreground) Notices.receivedFile(getApplication(), safeName(name))
                 publishPending()
             }
         }
@@ -1080,8 +1091,22 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        releaseLink()
         stopSearch()
         session?.disconnect()
+    }
+
+    private fun keepLink() {
+        if (keepAlive) return
+        keepAlive = true
+        runCatching { LinkService.start(getApplication()) }
+            .onFailure { Diagnostics.warn("app", "cannot keep the Mac link", it) }
+    }
+
+    private fun releaseLink() {
+        if (!keepAlive) return
+        keepAlive = false
+        LinkService.stop(getApplication())
     }
 
     fun cancelFile() {

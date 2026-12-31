@@ -27,8 +27,8 @@ android {
         applicationId = "io.easytransmit.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 7
-        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.5.2"
+        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 8
+        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.5.3"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -76,6 +76,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.activity:activity-compose:1.13.1")
+    implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel:2.11.1")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.zxing:core:3.6.0")
