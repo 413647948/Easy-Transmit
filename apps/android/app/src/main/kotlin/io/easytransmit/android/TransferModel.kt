@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -84,6 +85,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     private var foreground = false
     private var keepAlive = false
+    private var warnedBackground = false
     private var search: Job? = null
     private var attempt: TransferSession? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -463,7 +465,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             refreshPermissions()
             resumeSearch()
             wake.trySend(Unit)
-        } else if (!keepAlive) stopSearch()
+        } else if (keepAlive) {
+            runCatching { LinkService.start(getApplication()) }
+                .onFailure { Diagnostics.warn("app", "cannot keep the Mac link", it) }
+        } else stopSearch()
     }
 
     fun reconnect() {
@@ -743,6 +748,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             "connected" -> {
                 connected = true
                 if (notice == shareNotice) notice = null
+                warnBackground()
                 viewModelScope.launch {
                     networks = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
                 }
@@ -1094,6 +1100,14 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         releaseLink()
         stopSearch()
         session?.disconnect()
+    }
+
+    private fun warnBackground() {
+        if (warnedBackground) return
+        val power = getApplication<Application>().getSystemService(PowerManager::class.java) ?: return
+        if (power.isIgnoringBatteryOptimizations(getApplication<Application>().packageName)) return
+        warnedBackground = true
+        notice = "要在后台保持与 Mac 的连接，请在系统设置里允许 Easy-Transmit 后台运行，并把耗电管理设为不限制。"
     }
 
     private fun keepLink() {

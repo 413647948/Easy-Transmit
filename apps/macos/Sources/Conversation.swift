@@ -32,26 +32,29 @@ struct Conversation: View {
                 }
                 Spacer()
                 Button {
-                    NSWorkspace.shared.open(local.inbox)
-                } label: {
-                    Label("收件箱", systemImage: "tray")
-                }
-                Button(action: confirmCleanup) {
-                    Label("清理", systemImage: "trash")
-                }
-                .help("清理聊天记录")
-                Button {
                     tipping = true
                 } label: {
                     Label("打赏", systemImage: "cup.and.saucer")
                 }
                 .help("向作者表示心意")
                 Button {
+                    NSWorkspace.shared.open(local.inbox)
+                } label: {
+                    Label("收件箱", systemImage: "tray")
+                }
+                .help("收件箱")
+                Button(action: confirmCleanup) {
+                    Label("清理", systemImage: "trash")
+                }
+                .help("清理聊天记录")
+                Button {
                     model.showSettings = true
                 } label: {
                     Label("设置", systemImage: "gearshape")
                 }
+                .help("设置")
             }
+            .labelStyle(.iconOnly)
             .padding(18)
             if let problem = model.problem {
                 HStack {

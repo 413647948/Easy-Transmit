@@ -244,12 +244,13 @@ private fun App(model: TransferModel) {
         ) {
             if (page == Page.Home) {
                 Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Easy-Transmit", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    IconButton(onClick = { tipping = true }) {
-                        Glyph(R.drawable.ic_coffee, "打赏")
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Easy-Transmit", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconButton(onClick = { tipping = true }) {
+                            Glyph(R.drawable.ic_coffee, "打赏")
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
                     if (model.inbox.isNotEmpty() && !model.saving) {
                         TextButton(onClick = { showInbox = true }) {
                             Text(if (model.exporting) "正在导出…" else "收件箱 · ${model.inbox.size}")

@@ -9,14 +9,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 
 /** Keeps the paired Mac link alive after the phone leaves the foreground. */
 class LinkService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -27,7 +33,49 @@ class LinkService : Service() {
         } else {
             startForeground(Notices.linkId, notification)
         }
+        runCatching { holdLocks() }
+            .onFailure { Diagnostics.warn("app", "cannot hold the Mac link awake", it) }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    /** ColorOS can freeze a background process and drop the Mac socket unless the CPU and Wi-Fi stay awake. */
+    private fun holdLocks() {
+        if (wakeLock?.isHeld != true) {
+            wakeLock = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "easy-transmit:link")
+                .apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        }
+        val wifi = applicationContext.getSystemService(WifiManager::class.java) ?: return
+        if (wifiLock?.isHeld != true) {
+            @Suppress("DEPRECATION")
+            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "easy-transmit:link").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        if (multicastLock?.isHeld != true) {
+            multicastLock = wifi.createMulticastLock("easy-transmit:link").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }.getOrNull()
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }.getOrNull()
+        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }.getOrNull()
+        wakeLock = null
+        wifiLock = null
+        multicastLock = null
     }
 
     companion object {
