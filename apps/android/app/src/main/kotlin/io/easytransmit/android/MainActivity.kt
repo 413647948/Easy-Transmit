@@ -120,6 +120,7 @@ private fun App(model: TransferModel) {
     var guide by rememberSaveable { mutableStateOf(false) }
     var chooser by rememberSaveable { mutableStateOf(false) }
     var cleaning by rememberSaveable { mutableStateOf(false) }
+    var tipping by rememberSaveable { mutableStateOf(false) }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         // The scanned text is only ever parsed as an invitation.
@@ -182,6 +183,9 @@ private fun App(model: TransferModel) {
                         TextButton(onClick = { showInbox = true }) {
                             Text(if (model.exporting) "正在导出…" else "收件箱 · ${model.inbox.size}")
                         }
+                    }
+                    IconButton(onClick = { tipping = true }) {
+                        Glyph(R.drawable.ic_coffee, "打赏")
                     }
                     if (model.trusted) {
                         IconButton(onClick = { cleaning = true }, enabled = model.messages.isNotEmpty() && !model.saving,
@@ -259,6 +263,7 @@ private fun App(model: TransferModel) {
         )
     }
     if (cleaning) CleanupDialog(model) { cleaning = false }
+    if (tipping) TipDialog(model.canSave) { tipping = false }
     if (showInbox) {
         AlertDialog(
             onDismissRequest = { showInbox = false },
