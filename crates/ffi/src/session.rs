@@ -53,6 +53,7 @@ pub fn rename_duplicate_files(enabled: bool) {
 
 enum Command {
     Text(String),
+    Clipboard(String),
     File(String, CancellationToken),
 }
 
@@ -160,6 +161,13 @@ impl TransferSession {
             return Err(TransferError::new("消息不能超过 256 KiB"));
         }
         self.enqueue(Command::Text(text))
+    }
+
+    pub fn send_clipboard(&self, text: String) -> Result<(), TransferError> {
+        if text.len() > 256 * 1024 {
+            return Err(TransferError::new("剪切板内容不能超过 256 KiB"));
+        }
+        self.enqueue(Command::Clipboard(text))
     }
 
     pub fn send_file(&self, path: String) -> Result<(), TransferError> {
@@ -392,6 +400,13 @@ async fn exchange(
             log::info("transfer", format!("received text ({} bytes)", text.len()));
             state.emit(TransferEvent::new("text", text));
         }
+        Event::Clipboard(text) => {
+            log::info(
+                "transfer",
+                format!("received clipboard ({} bytes)", text.len()),
+            );
+            state.emit(TransferEvent::new("clipboard", text));
+        }
         Event::Receiving(p) => {
             if receiving.is_none() {
                 receiving = Some((Instant::now(), p.total));
@@ -455,6 +470,10 @@ async fn send(
                 sender.text(&text).await?;
                 log::info("transfer", format!("sent text ({} bytes)", text.len()));
                 state.emit(TransferEvent::new("sent_text", text));
+            }
+            Command::Clipboard(text) => {
+                sender.clipboard(&text).await?;
+                log::info("transfer", format!("sent clipboard ({} bytes)", text.len()));
             }
             Command::File(path, cancel) => {
                 let source = Path::new(&path);

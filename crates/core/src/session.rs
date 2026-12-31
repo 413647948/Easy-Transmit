@@ -80,6 +80,7 @@ pub struct Receiver {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Text(String),
+    Clipboard(String),
     Receiving(Progress),
     Received(PathBuf),
     Cancelled,
@@ -163,6 +164,10 @@ fn read_ahead(
 impl Sender {
     pub async fn text(&mut self, text: &str) -> Result<()> {
         self.writer.frame(wire::TEXT, text.as_bytes()).await
+    }
+
+    pub async fn clipboard(&mut self, text: &str) -> Result<()> {
+        self.writer.frame(wire::CLIPBOARD, text.as_bytes()).await
     }
 
     /// End the session on purpose. The peer keeps any unfinished file for later.
@@ -321,6 +326,9 @@ impl Receiver {
             let may_restart = std::mem::take(&mut resumable);
             match op {
                 wire::TEXT => on_event(Event::Text(std::str::from_utf8(&self.body)?.to_owned())),
+                wire::CLIPBOARD => on_event(Event::Clipboard(
+                    std::str::from_utf8(&self.body)?.to_owned(),
+                )),
                 wire::CLOSE if self.body.is_empty() => {
                     crate::diagnostics::info("session", "peer closed the session");
                     return Ok(());

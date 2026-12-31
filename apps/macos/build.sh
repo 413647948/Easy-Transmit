@@ -21,6 +21,7 @@ mkdir -p "$app/Contents/MacOS"
 cp apps/macos/Info.plist "$app/Contents/"
 mkdir -p "$app/Contents/Resources"
 cp apps/macos/Resources/AppIcon.icns "$app/Contents/Resources/"
+cp apps/macos/Resources/tip_wechat.png "$app/Contents/Resources/"
 if [[ -n ${EASY_TRANSMIT_VERSION:-} ]]; then
     plutil -replace CFBundleShortVersionString -string "$EASY_TRANSMIT_VERSION" "$app/Contents/Info.plist"
 fi

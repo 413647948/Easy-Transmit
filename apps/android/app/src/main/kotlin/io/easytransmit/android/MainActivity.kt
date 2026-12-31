@@ -1,10 +1,12 @@
 package io.easytransmit.android
 
 import android.app.DownloadManager
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.view.DragEvent
 import android.os.Bundle
 import android.provider.Settings
 import android.webkit.MimeTypeMap
@@ -53,6 +55,7 @@ class MainActivity : ComponentActivity() {
         model.offerShare(intent)
         consumeShare()
         enableEdgeToEdge()
+        window.decorView.setOnDragListener { _, event -> onDrag(event) }
         setContent {
             val colors = if (isSystemInDarkTheme()) {
                 darkColorScheme(primary = Color(0xff73dfca), secondaryContainer = Color(0xff24413c),
@@ -80,6 +83,11 @@ class MainActivity : ComponentActivity() {
         model.setForeground(true)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        model.setWindowFocus(hasFocus)
+    }
+
     override fun onResume() {
         super.onResume()
         // Covers permissions changed in a dialog or a split screen.
@@ -96,6 +104,47 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         model.offerShare(intent)
         consumeShare()
+    }
+
+    private fun onDrag(event: DragEvent): Boolean {
+        when (event.action) {
+            DragEvent.ACTION_DRAG_STARTED -> return acceptsDrop(event)
+            DragEvent.ACTION_DRAG_ENTERED, DragEvent.ACTION_DRAG_LOCATION -> model.dropping = true
+            DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> model.dropping = false
+            DragEvent.ACTION_DROP -> {
+                val permission = requestDragAndDropPermissions(event)
+                try {
+                    val uris = buildList {
+                        val clip = event.clipData ?: return@buildList
+                        for (index in 0 until clip.itemCount) {
+                            clip.getItemAt(index).uri?.let(::add)
+                        }
+                    }
+                    val text = event.clipData?.takeIf { uris.isEmpty() && it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(this)?.toString()
+                    model.acceptDrop(uris, text)
+                } finally {
+                    permission?.release()
+                    model.dropping = false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun acceptsDrop(event: DragEvent): Boolean {
+        val description = event.clipDescription ?: return false
+        if (description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+            description.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML) ||
+            description.hasMimeType("text/*")
+        ) return true
+        for (index in 0 until description.mimeTypeCount) {
+            val type = description.getMimeType(index)
+            if (type != ClipDescription.MIMETYPE_TEXT_URILIST) return true
+        }
+        return event.clipData?.let { clip ->
+            (0 until clip.itemCount).any { clip.getItemAt(it).uri != null }
+        } == true
     }
 
     // Drop the share extras so rotation or process recreation does not send the same items again.
@@ -170,6 +219,7 @@ private fun App(model: TransferModel) {
         if (page == Page.Browser && !model.busy && (!model.trusted || !model.canBrowse)) page = Page.Home
     }
 
+    Box(Modifier.fillMaxSize()) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier.safeDrawingPadding().imePadding().wrapContentWidth()
@@ -222,6 +272,18 @@ private fun App(model: TransferModel) {
                 model.localCode.isNotEmpty() -> Pairing(model, permissions)
             }
         }
+    }
+    if (model.dropping) {
+        Box(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+                Text("松开以发送到 Mac", Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                    style = MaterialTheme.typography.titleMedium)
+            }
+        }
+    }
     }
     if (guide) {
         AlertDialog(

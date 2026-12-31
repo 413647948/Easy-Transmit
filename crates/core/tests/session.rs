@@ -70,6 +70,32 @@ async fn paired_peers_exchange_text() {
 }
 
 #[tokio::test]
+async fn paired_peers_exchange_clipboard_without_chat_text() {
+    let dir = tempdir().unwrap();
+    let (a, b) = sessions(dir.path(), false, false).await;
+    let (mut a_tx, a_rx) = a.unwrap().split();
+    let (mut b_tx, b_rx) = b.unwrap().split();
+    a_tx.clipboard("手机复制的验证码").await.unwrap();
+    b_tx.clipboard("Mac 复制的地址").await.unwrap();
+    a_tx.close().await.unwrap();
+    b_tx.close().await.unwrap();
+    let mut events = Vec::new();
+    a_rx.run(dir.path(), |event| events.push(event))
+        .await
+        .unwrap();
+    b_rx.run(dir.path(), |event| events.push(event))
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::Clipboard("Mac 复制的地址".into()),
+            Event::Clipboard("手机复制的验证码".into())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn concurrent_bidirectional_transfers_and_cancellation() {
     let dir = tempdir().unwrap();
     let (a, b) = sessions(dir.path(), false, false).await;

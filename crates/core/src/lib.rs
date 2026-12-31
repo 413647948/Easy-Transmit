@@ -15,7 +15,7 @@ pub use session::{Event, Receiver, Sender, is_interruption};
 pub use tokio_util::sync::CancellationToken;
 pub use usb::{UsbDevice, UsbTunnel};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Compare this value on the two devices before trusting a public certificate.
 pub fn certificate_fingerprint(der: &[u8]) -> String {

@@ -12,6 +12,7 @@ pub const SAVED: u8 = 8;
 pub const CANCEL: u8 = 9;
 pub const RESUME: u8 = 10;
 pub const RESTART: u8 = 11;
+pub const CLIPBOARD: u8 = 12;
 pub const RESUME_LEN: usize = 8 + 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 

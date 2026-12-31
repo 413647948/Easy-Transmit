@@ -2,6 +2,8 @@ package io.easytransmit.android
 
 import android.Manifest
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -110,6 +112,9 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     var canSave by mutableStateOf(Storage.canSave(app))
         private set
+    var clipboardSharing by mutableStateOf(settings.getBoolean("clipboard", false))
+        private set
+    var dropping by mutableStateOf(false)
     var saving by mutableStateOf(false)
         private set
     private val saveLock = Mutex()
@@ -117,6 +122,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     val waitingForMac get() = pairingJob != null
 
     private var session: TransferSession? = null
+    private val clipboard = app.getSystemService(ClipboardManager::class.java)
+    private var windowFocused = false
+    private var applyingClipboard = false
+    private var lastClipboard: String? = null
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        publishClipboard()
+    }
     private var filePickerPeer: String? = null
     private var target = ""
     var overUsb by mutableStateOf(false)
@@ -152,6 +164,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     init {
         Diagnostics.start(app)
         logPermissions()
+        clipboard.addPrimaryClipChangedListener(clipboardListener)
         viewModelScope.launch {
             while (true) {
                 delay(1_000)
@@ -406,6 +419,39 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             while (active) delay(50)
             startSession(afterPairing = false, usb = usb)
         }
+    }
+
+    fun setWindowFocus(focused: Boolean) {
+        windowFocused = focused
+        if (focused) publishClipboard()
+    }
+
+    fun updateClipboardSharing(enabled: Boolean) {
+        clipboardSharing = enabled
+        settings.edit().putBoolean("clipboard", enabled).apply()
+        Diagnostics.info("clipboard", if (enabled) "sharing on" else "sharing off")
+        if (enabled) publishClipboard()
+    }
+
+    fun acceptDrop(uris: List<Uri>, text: String?) {
+        dropping = false
+        val files = uris.distinct().take(maxPicked)
+        if (files.isNotEmpty()) {
+            Diagnostics.info("transfer", "dropped ${files.size} files")
+            if (uris.size > maxPicked) notice = "一次最多发送 $maxPicked 个文件，已添加前 $maxPicked 个"
+            enqueue(files, "无法读取拖入的文件")
+            if (paused) reconnect() else wake.trySend(Unit)
+            return
+        }
+        val dropped = text?.trim().orEmpty()
+        if (dropped.isEmpty()) {
+            notice = "没有可发送的拖入内容"
+            return
+        }
+        sharedText = dropped.take(256 * 1024)
+        persistQueue()
+        flushShare()
+        if (!connected) notice = if (trusted || busy) shareNotice else "已收下分享，配对并连接 Mac 后发送"
     }
 
     fun setForeground(visible: Boolean) {
@@ -698,8 +744,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 }
                 preferences.edit().putString(localCode, "$peerCode\n$address").apply()
                 flushShare()
+                publishClipboard()
             }
             "text", "sent_text" -> append(Message(event.value, event.kind == "sent_text"))
+            "clipboard" -> applyClipboard(event.value)
             "sending" -> if (outgoing != null) outgoing = Progress(
                 "正在发送 · ${safeName(File(event.value).name)}", event.transferred, event.total
             )
@@ -905,6 +953,39 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         val file = outbound.removeFirstOrNull() ?: return
         persistQueue()
         viewModelScope.launch(Dispatchers.IO) { files.discard(file) }
+    }
+
+    private fun publishClipboard() {
+        if (!clipboardSharing || !windowFocused || applyingClipboard || !connected || closing) return
+        val text = readClipboard() ?: return
+        if (text.isEmpty() || text == lastClipboard || text.toByteArray().size > 256 * 1024) return
+        val handle = session ?: return
+        try {
+            handle.sendClipboard(text)
+            lastClipboard = text
+        } catch (e: Exception) {
+            Diagnostics.warn("clipboard", "cannot send clipboard", e)
+        }
+    }
+
+    private fun readClipboard(): String? {
+        val clip = clipboard.primaryClip ?: return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0).coerceToText(getApplication())?.toString()
+    }
+
+    private fun applyClipboard(text: String) {
+        if (!clipboardSharing || text == lastClipboard) return
+        applyingClipboard = true
+        try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Easy-Transmit", text))
+            lastClipboard = text
+            notice = "已同步剪切板，可直接粘贴"
+        } catch (e: Exception) {
+            Diagnostics.warn("clipboard", "cannot write clipboard", e)
+        } finally {
+            applyingClipboard = false
+        }
     }
 
     fun sendText() {

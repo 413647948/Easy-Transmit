@@ -38,6 +38,12 @@ struct SettingsSheet: View {
                             pair()
                         }
                     }
+                    section("剪切板") {
+                        Toggle("共享剪切板", isOn: $model.clipboardSharing)
+                        Text("打开后，这台 Mac 复制的文字会同步到手机，手机复制的文字也会写入这台 Mac 的剪切板。手机需要让 Easy-Transmit 窗口处于前台，才能读到新复制的内容。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     section("灵动岛") {
                         Toggle("在屏幕顶部显示灵动岛", isOn: $model.islandEnabled)
                         Text("收到消息或传输文件时在屏幕顶部提示，把文件拖到那里即可发送到手机。")
@@ -68,7 +74,7 @@ struct SettingsSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 480, height: 480)
+        .frame(width: 480, height: 560)
         .onAppear {
             address = model.bindAddress
             model.refreshAddresses()

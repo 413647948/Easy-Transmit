@@ -9,6 +9,7 @@ struct Conversation: View {
     @State private var scanning = false
     @State private var pairAfterSettings = false
     @State private var dropping = false
+    @State private var tipping = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,6 +40,12 @@ struct Conversation: View {
                     Label("清理", systemImage: "trash")
                 }
                 .help("清理聊天记录")
+                Button {
+                    tipping = true
+                } label: {
+                    Label("打赏", systemImage: "cup.and.saucer")
+                }
+                .help("请作者喝杯咖啡")
                 Button {
                     model.showSettings = true
                 } label: {
@@ -110,6 +117,9 @@ struct Conversation: View {
             }
         }) {
             SettingsSheet(model: model, local: local) { pairAfterSettings = true }
+        }
+        .sheet(isPresented: $tipping) {
+            TipSheet { tipping = false }
         }
     }
 
@@ -321,6 +331,41 @@ private struct TransferRow: View {
 
     private func bytes(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file)
+    }
+}
+
+private struct TipSheet: View {
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("请作者喝杯咖啡").font(.title2.bold())
+            Text("如果喜欢这款软件，请给作者打赏。用微信扫一扫即可。")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if let image = tipImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.none)
+                    .scaledToFit()
+                    .frame(width: 240, height: 240)
+                    .padding(8)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            Text("这是微信个人收款码，付款时请在微信里输入金额。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button("关闭", action: close)
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(24)
+        .frame(width: 320)
+    }
+
+    private var tipImage: NSImage? {
+        guard let url = Bundle.main.url(forResource: "tip_wechat", withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
     }
 }
 

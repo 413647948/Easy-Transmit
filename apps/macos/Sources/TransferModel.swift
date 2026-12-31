@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Combine
 import Network
@@ -70,6 +71,13 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     @Published var islandEnabled = UserDefaults.standard.object(forKey: "island") as? Bool ?? true {
         didSet { UserDefaults.standard.set(islandEnabled, forKey: "island") }
     }
+    @Published var clipboardSharing = UserDefaults.standard.bool(forKey: "clipboard") {
+        didSet {
+            UserDefaults.standard.set(clipboardSharing, forKey: "clipboard")
+            Diagnostics.info("clipboard", clipboardSharing ? "sharing on" : "sharing off")
+            if clipboardSharing { publishClipboard(force: true) }
+        }
+    }
     let activity = PassthroughSubject<Activity, Never>()
     private var preparing = false
     private var early: [URL] = []
@@ -85,6 +93,10 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private var usbLink: UsbLink?
     private var usbSetup: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
+    private var clipboardWatch: Task<Void, Never>?
+    private var lastClipboard = ""
+    private var applyingClipboard = false
+    private var clipboardCount = NSPasteboard.general.changeCount
     private var pairing = false
 
     var peer: Device? { devices.first }
@@ -400,6 +412,42 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             "local=\(local?.device.id.prefix(8) ?? "-") peer=\(peer?.id.prefix(8) ?? "-") queued=\(outbound.count)"
     }
 
+    private func watchClipboard() {
+        guard clipboardWatch == nil else { return }
+        clipboardWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(600))
+                self?.publishClipboard()
+            }
+        }
+    }
+
+    private func publishClipboard(force: Bool = false) {
+        guard clipboardSharing, connected, let session, !applyingClipboard else { return }
+        let board = NSPasteboard.general
+        if !force && board.changeCount == clipboardCount { return }
+        clipboardCount = board.changeCount
+        guard let text = board.string(forType: .string), !text.isEmpty, text != lastClipboard,
+              text.utf8.count <= 256 * 1024 else { return }
+        do {
+            try session.sendClipboard(text: text)
+            lastClipboard = text
+        } catch {
+            Diagnostics.warn("clipboard", "cannot send clipboard: \(explanation(error))")
+        }
+    }
+
+    private func applyClipboard(_ text: String) {
+        guard clipboardSharing, text != lastClipboard else { return }
+        applyingClipboard = true
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(text, forType: .string)
+        clipboardCount = board.changeCount
+        lastClipboard = text
+        applyingClipboard = false
+    }
+
     func sendText() {
         guard connected, let session, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
@@ -548,6 +596,10 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
                 append(.notice("已与 \(peer?.name ?? "对方") 建立加密连接"))
                 activity.send(.connected)
                 pump()
+                watchClipboard()
+                publishClipboard(force: true)
+            case "clipboard":
+                applyClipboard(event.value)
             case "text", "sent_text":
                 append(.text(event.value), outgoing: event.kind == "sent_text")
                 if event.kind == "text" { activity.send(.text(event.value)) }

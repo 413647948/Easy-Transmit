@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         result = receiver.run(&inbox, |event| match event {
             Event::Text(text) => println!("对方：{text:?}"),
+            Event::Clipboard(text) => println!("收到剪切板（{} 字节）", text.len()),
             Event::Receiving(p) => report(p),
             Event::Received(path) => println!("已校验并保存：{path:?}"),
             Event::Cancelled => println!("对方已取消发送"),

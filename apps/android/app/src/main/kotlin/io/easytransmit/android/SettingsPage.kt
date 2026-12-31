@@ -51,6 +51,16 @@ internal fun ColumnScope.SettingsPage(model: TransferModel, permissions: Permiss
             } else Hint("还没有已配对的设备")
         }
         Card {
+            Title("剪切板")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("共享剪切板", style = MaterialTheme.typography.bodyLarge)
+                    Hint("打开后，这台手机复制的文字会同步到 Mac，Mac 复制的文字也会写入手机剪切板。手机只能在 Easy-Transmit 窗口处于前台时读取新复制的内容。")
+                }
+                Switch(checked = model.clipboardSharing, onCheckedChange = model::updateClipboardSharing)
+            }
+        }
+        Card {
             Title("权限")
             PermissionRow(if (Build.VERSION.SDK_INT >= 30) "所有文件访问权限" else "存储权限",
                 "用于在应用内浏览和选择文件", model.canBrowse, permissions.storage)
