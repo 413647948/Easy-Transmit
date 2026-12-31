@@ -255,12 +255,11 @@ private fun App(model: TransferModel) {
                         Glyph(R.drawable.ic_coffee, "打赏")
                     }
                     if (model.trusted) {
-                        IconButton(onClick = { cleaning = true }, enabled = model.messages.isNotEmpty() && !model.saving,
-                            modifier = Modifier.offset(x = 14.dp)) {
+                        IconButton(onClick = { cleaning = true }, enabled = model.messages.isNotEmpty() && !model.saving) {
                             Glyph(R.drawable.ic_delete, "清理")
                         }
                     }
-                    IconButton(onClick = { page = Page.Settings }, modifier = Modifier.offset(x = 10.dp)) {
+                    IconButton(onClick = { page = Page.Settings }) {
                         Glyph(R.drawable.ic_settings, "设置")
                     }
                 }

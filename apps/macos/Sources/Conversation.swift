@@ -45,7 +45,7 @@ struct Conversation: View {
                 } label: {
                     Label("打赏", systemImage: "cup.and.saucer")
                 }
-                .help("请作者喝杯咖啡")
+                .help("向作者表示心意")
                 Button {
                     model.showSettings = true
                 } label: {
@@ -339,8 +339,8 @@ private struct TipSheet: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("请作者喝杯咖啡").font(.title2.bold())
-            Text("如果喜欢这款软件，请给作者打赏。用微信扫一扫即可。")
+            Text("向作者表示心意").font(.title2.bold())
+            Text("如果喜欢这款软件，请给作者打赏，金额随意。")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             if let image = tipImage {
@@ -353,9 +353,6 @@ private struct TipSheet: View {
                     .background(Color.white)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
             }
-            Text("这是微信个人收款码，付款时请在微信里输入金额。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
             Button("关闭", action: close)
                 .keyboardShortcut(.defaultAction)
         }
