@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   android:
@@ -52,3 +53,11 @@ jobs:
           size=$(wc -c < target/dist/*.dmg)
           echo "DMG size: $size bytes" >> "$GITHUB_STEP_SUMMARY"
           test "$size" -lt 20000000
+      - name: Upload the macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Easy-Transmit-macos-dmg
+          path: |
+            target/dist/*.dmg
+            target/dist/*.dmg.sha256
+          if-no-files-found: error
