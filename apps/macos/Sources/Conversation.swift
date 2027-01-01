@@ -91,6 +91,12 @@ struct Conversation: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    tipping = true
+                } label: {
+                    Label("打赏", systemImage: "cup.and.saucer")
+                }
+                .help("向作者表示心意")
                 if let link, let openWindow {
                     Button {
                         openWindow(link.id)
@@ -99,12 +105,6 @@ struct Conversation: View {
                     }
                     .help("在新窗口打开")
                 }
-                Button {
-                    tipping = true
-                } label: {
-                    Label("打赏", systemImage: "cup.and.saucer")
-                }
-                .help("向作者表示心意")
                 Button {
                     NSWorkspace.shared.open(local.inbox)
                 } label: {
