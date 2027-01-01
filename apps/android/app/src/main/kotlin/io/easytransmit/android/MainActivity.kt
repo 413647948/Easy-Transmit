@@ -19,6 +19,7 @@ import androidx.core.view.WindowCompat
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -38,6 +39,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -227,7 +229,7 @@ private fun App(model: TransferModel) {
             if (page == Page.Home) {
                 Diagnostics.info("pairing", "scanner opened")
                 scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    .setPrompt("扫描 Mac 上的 Easy-Transmit 配对二维码")
+                    .setPrompt("扫描 Easy-Transmit 配对二维码")
                     .setOrientationLocked(false).setBeepEnabled(false)
                     .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false))
             }
@@ -390,6 +392,7 @@ private fun App(model: TransferModel) {
     }
     if (cleaning) CleanupDialog(model) { cleaning = false }
     if (tipping) TipDialog(model.canSave) { tipping = false }
+    PairingDialogs(model)
     if (showInbox) {
         AlertDialog(
             onDismissRequest = { showInbox = false },
@@ -475,7 +478,7 @@ private fun ColumnScope.WaitingForMac(model: TransferModel, permissions: Permiss
             CenteredHint("允许访问附近的设备后，会自动继续配对。")
             Button(onClick = permissions.lan) { Text("去设置") }
         } else {
-            Text("请在 Mac 上点「允许」", style = MaterialTheme.typography.headlineSmall,
+            Text("请在对方设备上点「允许」", style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
             CenteredHint("配对请求已发送，这台手机显示为「${deviceName()}」。")
             LinearProgressIndicator(Modifier.width(160.dp))
@@ -488,10 +491,11 @@ private fun ColumnScope.WaitingForMac(model: TransferModel, permissions: Permiss
 private fun ColumnScope.Pairing(model: TransferModel, permissions: Permissions) {
     Centered {
         Emblem()
-        Text("与 Mac 配对", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        CenteredHint("让 Mac 连上这部手机的个人热点，或让两台设备连同一个 Wi-Fi。然后在 Mac 上打开 Easy-Transmit，点「扫码配对」，再扫描二维码。")
+        Text("配对设备", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        CenteredHint("让设备连上同一 Wi-Fi，或让 Mac 和平板连上这部手机的热点。可以扫描 Mac 或其他手机、平板上的二维码，也可以显示本机二维码给对方扫描。")
         if (model.cameraDenied) Banner("扫码需要相机权限", "去设置", permissions.camera)
-        else Button(onClick = permissions.camera) { Text("扫描 Mac 配对二维码") }
+        else Button(onClick = permissions.camera) { Text("扫描配对二维码") }
+        OutlinedButton(onClick = model::showPairingCode) { Text("显示配对二维码") }
     }
 }
 
@@ -724,7 +728,7 @@ private fun DevicePanel(
                     model.peers.forEach { mac ->
                         val current = mac.fingerprint == model.peerPrint
                         val status = when {
-                            current && model.connected && !model.closing -> "已连接"
+                            mac.fingerprint in model.online -> "已连接"
                             current && (model.active || model.searching) -> "正在连接"
                             current -> "当前对话"
                             else -> "点按打开对话"
@@ -752,8 +756,49 @@ private fun DevicePanel(
             }
             if (model.peers.isEmpty()) Spacer(Modifier.weight(1f))
             TextButton(onClick = pair, enabled = !model.busy && model.scannedMac == null) {
-                Text("配对新的 Mac")
+                Text("扫描二维码配对")
+            }
+            TextButton(onClick = { model.showPairingCode() }, enabled = !model.busy) {
+                Text("显示配对二维码")
             }
         }
     }
 }
+
+@Composable
+private fun PairingDialogs(model: TransferModel) {
+    val invite = model.pairingInvite
+    if (invite != null) {
+        val image = remember(invite) { pairingBitmap(invite) }
+        AlertDialog(
+            onDismissRequest = model::cancelHost,
+            title = { Text("让对方扫描这个二维码") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (image != null) Image(image.asImageBitmap(), "配对二维码", Modifier.size(220.dp))
+                    Text("二维码 2 分钟内有效。对方扫码后，在这里点允许。", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = model::cancelHost) { Text("取消") } }
+        )
+    }
+    val peer = model.pairingPeer
+    if (peer != null) {
+        AlertDialog(
+            onDismissRequest = { model.answerPairing(false) },
+            title = { Text("允许配对？") },
+            text = { Text("「$peer」请求与这台设备配对。允许后，双方可以互传文字和文件。") },
+            confirmButton = { TextButton(onClick = { model.answerPairing(true) }) { Text("允许") } },
+            dismissButton = { TextButton(onClick = { model.answerPairing(false) }) { Text("拒绝") } }
+        )
+    }
+}
+
+private fun pairingBitmap(text: String): android.graphics.Bitmap? = runCatching {
+    val matrix = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, 512, 512)
+    val bitmap = android.graphics.Bitmap.createBitmap(matrix.width, matrix.height, android.graphics.Bitmap.Config.ARGB_8888)
+    for (x in 0 until matrix.width) for (y in 0 until matrix.height) {
+        bitmap.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+    }
+    bitmap
+}.getOrNull()

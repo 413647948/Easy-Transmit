@@ -32,6 +32,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.easy_transmit_ffi.PairingClient
+import uniffi.easy_transmit_ffi.PairingHost
+import uniffi.easy_transmit_ffi.TransferHub
 import uniffi.easy_transmit_ffi.TransferEvent
 import uniffi.easy_transmit_ffi.TransferException
 import uniffi.easy_transmit_ffi.TransferSession
@@ -47,8 +49,10 @@ internal data class PairedMac(
     val fingerprint: String,
     val address: String,
     val name: String,
+    /** True when this device scanned the peer and should dial it. */
+    val dial: Boolean = true,
 ) {
-    val label: String get() = name.ifBlank { "Mac · ${fingerprint.take(8)}" }
+    val label: String get() = name.ifBlank { "设备 · ${fingerprint.take(8)}" }
 }
 internal data class Progress(val title: String, val done: ULong = 0u, val total: ULong = 0u)
 
@@ -107,6 +111,12 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     var peers by mutableStateOf<List<PairedMac>>(emptyList())
         private set
+    var online by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var pairingInvite by mutableStateOf<String?>(null)
+        private set
+    var pairingPeer by mutableStateOf<String?>(null)
+        private set
     val currentMacLabel: String
         get() = peers.firstOrNull { it.fingerprint == peerPrint }?.label ?: "我的 Mac"
     var busy by mutableStateOf(true)
@@ -137,6 +147,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
     val waitingForMac get() = pairingJob != null
 
     private var session: TransferSession? = null
+    private val live = mutableMapOf<String, TransferSession>()
+    private val pumps = mutableMapOf<String, Job>()
+    private var hub: TransferHub? = null
+    private var hubJob: Job? = null
+    private var host: PairingHost? = null
+    private var hostJob: Job? = null
+    private val searches = mutableMapOf<String, Job>()
     private val clipboard = app.getSystemService(ClipboardManager::class.java)
     private var windowFocused = false
     private var applyingClipboard = false
@@ -376,14 +393,9 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         if (busy || !trusted || localCode.isEmpty()) return
         val forgotten = peerPrint
         Diagnostics.info("app", "forgot device ${forgotten.take(8)}")
-        releaseLink()
-        stopSearch()
         browsed = emptyList()
         viewModelScope.launch {
-            if (active) {
-                disconnect()
-                while (active) delay(50)
-            }
+            dropPeer(forgotten)
             stopCopies()
             outbound.clear()
             sharedText = null
@@ -395,6 +407,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 Queue.remove(files.queue, forgotten)
             }
             peers = remaining
+            publishPeers()
             val next = remaining.firstOrNull()
             if (next == null) saveTrust(null, "", "")
             else openMac(next)
@@ -407,15 +420,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         Diagnostics.info("app", "selected device ${fingerprint.take(8)}")
         persistQueue()
         persistHistory()
-        releaseLink()
-        stopSearch()
-        viewModelScope.launch {
-            if (active) {
-                disconnect()
-                while (active) delay(50)
-            }
-            openMac(target)
-        }
+        openMac(target)
     }
 
     private fun openMac(target: PairedMac) {
@@ -428,10 +433,16 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         messages.clear()
         outbound.clear()
         sharedText = null
+        outgoing = null
+        incoming = null
+        session = live[target.fingerprint]
+        connected = target.fingerprint in online
+        active = session != null
         persistPeers()
         viewModelScope.launch {
             messages.addAll(withContext(Dispatchers.IO) { History.load(files.history, target.fingerprint) })
             restoreQueue()
+            if (connected) flushShare()
             resumeSearch()
         }
     }
@@ -442,7 +453,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             return stored.lineSequence().mapNotNull { line ->
                 val parts = line.split('\t')
                 if (parts.size < 3) null
-                else PairedMac(parts[1], parts[0], parts[2], parts.getOrElse(3) { "" })
+                else PairedMac(
+                    parts[1], parts[0], parts[2], parts.getOrElse(3) { "" },
+                    parts.getOrElse(4) { "1" } != "0",
+                )
             }.toList()
         }
         val saved = preferences.getString(local, null) ?: return emptyList()
@@ -453,7 +467,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     private fun persistPeers() {
         val body = peers.joinToString("\n") {
-            listOf(it.fingerprint, it.certificate, it.address, it.name).joinToString("\t")
+            listOf(it.fingerprint, it.certificate, it.address, it.name, if (it.dial) "1" else "0").joinToString("\t")
         }
         preferences.edit().putString("peers", body).putString("selected", peerPrint).apply()
     }
@@ -484,23 +498,20 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                         files.pruneOutgoing(emptyList())
                     }
                 } else {
-                    if (active) {
-                        disconnect()
-                        while (active) delay(50)
-                    }
                     if (trusted) {
                         persistQueue()
                         persistHistory()
                     }
                     val name = peers.firstOrNull { it.fingerprint == fingerprint }?.name
-                        ?: if (peers.isEmpty()) "我的 Mac" else "Mac · ${fingerprint.take(8)}"
-                    val saved = PairedMac(compact, fingerprint, target, name)
+                        ?: if (peers.isEmpty()) "我的 Mac" else "设备 · ${fingerprint.take(8)}"
+                    val saved = PairedMac(compact, fingerprint, target, name, dial = true)
                     peers = peers.filterNot { it.fingerprint == fingerprint } + saved
                     peerCode = compact
                     peerPrint = fingerprint
                     address = target
                     trusted = true
                     persistPeers()
+                    publishPeers()
                     messages.clear()
                     outbound.clear()
                     messages.addAll(withContext(Dispatchers.IO) {
@@ -516,6 +527,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 busy = false
             }
             paused = false
+            ensureHub()
             if (autoConnect) startSession(afterPairing = true) else resumeSearch()
         }
     }
@@ -608,13 +620,19 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         attempt?.disconnect()
         attempt = null
         running?.cancel()
+        searches.values.forEach { it.cancel() }
+        searches.clear()
         searching = false
     }
 
     // Keep looking for the paired Mac while the app is visible, so that
     // opening it on the phone's hotspot or a shared Wi-Fi is enough.
     private fun resumeSearch(pause: Long = 0) {
-        if ((!foreground && !keepAlive) || !trusted || active || busy || paused || !lanAllowed || search != null) return
+        ensureHub()
+        searchSides(pause)
+        if ((!foreground && !keepAlive) || !trusted || peerPrint in live || busy || paused || !lanAllowed || search != null) return
+        val dial = peers.firstOrNull { it.fingerprint == peerPrint }?.dial != false
+        if (!dial) return
         searching = true
         val peer = peerPrint
         search = viewModelScope.launch {
@@ -726,11 +744,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         usb: Boolean = isLoopback(address),
         found: Pair<TransferSession, TransferEvent>? = null
     ) {
-        if (!trusted || active || busy) {
+        if (!trusted || peerPrint in live || busy) {
             found?.first?.run { disconnect(); close() }
             return
         }
-        stopSearch()
+        searches.remove(peerPrint)?.cancel()
+        search?.cancel()
+        search = null
         paused = false
         keepLink()
         if (usb) {
@@ -745,6 +765,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         active = true
         if (found == null) Diagnostics.info("app", "connecting to $target usb=$usb afterPairing=$afterPairing")
         if (found == null) notice = null
+        val owner = peerPrint
+        val certificate = peerCode
         viewModelScope.launch {
             // Mac switches from the one-shot pairing endpoint to its transfer listener.
             val retryUntil = if (afterPairing) SystemClock.elapsedRealtime() + 8_000 else 0L
@@ -755,10 +777,11 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             try {
                 while (!closing) {
                     val handle = adopted?.first
-                        ?: TransferSession(files.identity.path, peerCode, files.inbox.path, target, false)
+                        ?: TransferSession(files.identity.path, certificate, files.inbox.path, target, false)
                     var pending = adopted?.second
                     adopted = null
-                    session = handle
+                    if (owner == peerPrint) session = handle
+                    live[owner] = handle
                     var connectedAt = 0L
                     var reason = ""
                     var error: String? = null
@@ -781,16 +804,20 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                                         recovering = false
                                     }
                                     if (event.kind == "sent" || event.kind == "received") recoveries = 0
-                                    receive(event)
+                                    if (owner == peerPrint) receive(event) else sideReceive(owner, event)
                                 }
                             }
                         }
                     } finally {
                         handle.disconnect()
                         handle.close()
-                        session = null
-                        connected = false
-                        incoming = null
+                        live.remove(owner)
+                        online = online - owner
+                        if (owner == peerPrint) {
+                            session = null
+                            connected = false
+                            incoming = null
+                        }
                         // A file the user already cancelled must not come back later.
                         if (cancelling && outgoing != null) finishHead()
                         cancelling = false
@@ -834,11 +861,15 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 Diagnostics.drain()
                 adopted?.first?.run { disconnect(); close() }
-                active = false
-                connected = false
-                closing = false
-                recovering = false
-                incoming = null
+                live.remove(owner)
+                online = online - owner
+                if (owner == peerPrint) {
+                    active = false
+                    connected = false
+                    closing = false
+                    recovering = false
+                    incoming = null
+                }
                 resumeSearch(rest)
             }
         }
@@ -858,6 +889,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         when (event.kind) {
             "connected" -> {
                 connected = true
+                online = online + peerPrint
                 if (notice == shareNotice) notice = null
                 warnBackground()
                 viewModelScope.launch {
@@ -1214,9 +1246,287 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun ensureHub() {
+        if (hub != null || peers.isEmpty() || localCode.isEmpty() || !lanAllowed) return
+        try {
+            val created = TransferHub(files.identity.path, files.inbox.path, "0.0.0.0:7357")
+            created.setPeers(peers.map { it.certificate })
+            hub = created
+            keepLink()
+            hubJob = viewModelScope.launch {
+                Diagnostics.info("app", "listening for paired devices")
+                while (hub === created) {
+                    while (true) {
+                        val incoming = created.pollSession() ?: break
+                        acceptInbound(incoming)
+                    }
+                    when (created.nextEvent()?.kind) {
+                        "closed" -> break
+                        "error" -> Diagnostics.warn("session", "listener error")
+                    }
+                    delay(100)
+                }
+                if (hub === created) hub = null
+            }
+        } catch (e: Exception) {
+            Diagnostics.warn("session", "cannot listen for devices", e)
+        }
+    }
+
+    private fun publishPeers() {
+        runCatching { hub?.setPeers(peers.map { it.certificate }) }
+            .onFailure { Diagnostics.warn("session", "cannot update paired devices", it) }
+    }
+
+    private fun stopHub() {
+        hubJob?.cancel()
+        hubJob = null
+        hub?.disconnect()
+        hub = null
+    }
+
+    private fun acceptInbound(incoming: TransferSession) {
+        val fingerprint = incoming.peer()
+        if (peers.none { it.fingerprint == fingerprint } || fingerprint in live) {
+            incoming.disconnect()
+            incoming.close()
+            return
+        }
+        Diagnostics.info("session", "accepted ${fingerprint.take(8)}")
+        live[fingerprint] = incoming
+        if (fingerprint == peerPrint) {
+            session = incoming
+            active = true
+        }
+        pumps[fingerprint] = viewModelScope.launch {
+            try {
+                while (true) {
+                    val event = incoming.nextEvent()
+                    if (event == null) {
+                        delay(100)
+                        continue
+                    }
+                    if (event.kind == "closed") break
+                    if (event.kind == "error") continue
+                    if (fingerprint == peerPrint) receive(event) else sideReceive(fingerprint, event)
+                }
+            } finally {
+                incoming.disconnect()
+                incoming.close()
+                live.remove(fingerprint)
+                pumps.remove(fingerprint)
+                online = online - fingerprint
+                if (fingerprint == peerPrint) {
+                    session = null
+                    connected = false
+                    active = false
+                }
+                resumeSearch()
+            }
+        }
+    }
+
+    private fun dropPeer(fingerprint: String) {
+        searches.remove(fingerprint)?.cancel()
+        pumps.remove(fingerprint)?.cancel()
+        live.remove(fingerprint)?.let {
+            it.disconnect()
+            it.close()
+        }
+        online = online - fingerprint
+        if (fingerprint == peerPrint) {
+            session = null
+            connected = false
+            active = false
+        }
+    }
+
+    private fun searchSides(pause: Long) {
+        if ((!foreground && !keepAlive) || busy || paused || !lanAllowed) return
+        for (peer in peers) {
+            if (peer.fingerprint == peerPrint || !peer.dial || peer.fingerprint in live) continue
+            if (searches[peer.fingerprint]?.isActive == true) continue
+            searches[peer.fingerprint] = viewModelScope.launch {
+                delay(pause)
+                var misses = 0
+                while (peer.fingerprint !in live) {
+                    val current = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
+                    if (current.isEmpty()) {
+                        delay(2_000)
+                        continue
+                    }
+                    val handle = TransferSession.discover(
+                        files.identity.path, peer.certificate, files.inbox.path,
+                        listOf(peer.address).filter { it.isNotBlank() && !isLoopback(it) },
+                        current.map { it.cidr },
+                        current.filter { it.shared }.map { it.cidr },
+                    )
+                    val first = awaitEvent(handle)
+                    if (first.kind == "connected" && peer.fingerprint !in live) {
+                        searches.remove(peer.fingerprint)
+                        startSideSession(peer, handle, first)
+                        return@launch
+                    }
+                    handle.disconnect()
+                    handle.close()
+                    misses++
+                    delay(if (misses < 5) 1_500 else 4_000)
+                }
+            }
+        }
+    }
+
+    private fun startSideSession(peer: PairedMac, handle: TransferSession, first: TransferEvent) {
+        live[peer.fingerprint] = handle
+        pumps[peer.fingerprint] = viewModelScope.launch {
+            var pending: TransferEvent? = first
+            try {
+                while (true) {
+                    val event = pending ?: handle.nextEvent()
+                    pending = null
+                    if (event == null) {
+                        delay(100)
+                        continue
+                    }
+                    if (event.kind == "closed") break
+                    if (event.kind == "error") continue
+                    if (peer.fingerprint == peerPrint) receive(event) else sideReceive(peer.fingerprint, event)
+                }
+            } finally {
+                handle.disconnect()
+                handle.close()
+                live.remove(peer.fingerprint)
+                pumps.remove(peer.fingerprint)
+                online = online - peer.fingerprint
+                if (peer.fingerprint == peerPrint) {
+                    session = null
+                    connected = false
+                    active = false
+                }
+                resumeSearch()
+            }
+        }
+    }
+
+    private fun sideReceive(fingerprint: String, event: TransferEvent) {
+        when (event.kind) {
+            "connected" -> {
+                online = online + fingerprint
+                peers = peers.map { if (it.fingerprint == fingerprint) it.copy(address = event.value) else it }
+                persistPeers()
+            }
+            "text", "sent_text" -> rememberSide(fingerprint, Message(event.value, event.kind == "sent_text"))
+            "received" -> {
+                val name = files.receivedName(event.value)
+                inbox.add(0, name)
+                rememberSide(fingerprint, Message("已收到 · ${safeName(name)}", false, name))
+                if (!foreground) Notices.receivedFile(getApplication(), safeName(name))
+                publishPending()
+            }
+            "clipboard" -> applyClipboard(event.value)
+        }
+        if (event.kind == "text" && !foreground) {
+            Notices.message(getApplication(), event.value.replace('\n', ' ').take(300))
+        }
+    }
+
+    private fun rememberSide(fingerprint: String, message: Message) {
+        viewModelScope.launch(historyWriter) {
+            val previous = History.load(files.history, fingerprint)
+            History.save(files.history, fingerprint, (listOf(message) + previous).take(History.limit))
+        }
+    }
+
+    fun showPairingCode() {
+        if (busy || localCode.isEmpty() || hostJob != null) return
+        if (!lanAllowed) {
+            permissionsNeedLan()
+            return
+        }
+        hostJob = viewModelScope.launch {
+            try {
+                val networks = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
+                val hostAddress = networks.firstOrNull()?.host
+                if (hostAddress == null) {
+                    notice = "没有可用的局域网地址，请先连接 Wi-Fi 或打开热点"
+                    return@launch
+                }
+                val created = PairingHost(files.identity.path, "0.0.0.0:0")
+                host = created
+                val until = SystemClock.elapsedRealtime() + 120_000
+                while (SystemClock.elapsedRealtime() < until) {
+                    val event = created.nextEvent()
+                    when (event?.kind) {
+                        null -> delay(100)
+                        "listening" -> pairingInvite = created.invitation(hostAddress, 7357u)
+                        "request" -> {
+                            pairingInvite = null
+                            pairingPeer = created.peerName().ifBlank { "附近的设备" }
+                            pairingCertificate = event.value
+                        }
+                        "paired" -> {
+                            val certificate = event.value
+                            val fingerprint = peerFingerprint(certificate)
+                            val name = pairingPeer ?: "设备 · ${fingerprint.take(8)}"
+                            peers = peers.filterNot { it.fingerprint == fingerprint } +
+                                PairedMac(certificate, fingerprint, "", name, dial = false)
+                            publishPeers()
+                            persistPeers()
+                            pairingPeer = null
+                            pairingCertificate = null
+                            openMac(peers.first { it.fingerprint == fingerprint })
+                            notice = "已配对 · $name"
+                            return@launch
+                        }
+                        "error", "closed" -> {
+                            notice = event.value.ifBlank { "配对已结束" }
+                            return@launch
+                        }
+                    }
+                }
+                notice = "配对二维码已过期，请重新显示"
+            } catch (e: Exception) {
+                report(e, "无法显示配对二维码")
+            } finally {
+                host?.cancel()
+                host = null
+                hostJob = null
+                pairingInvite = null
+            }
+        }
+    }
+
+    private var pairingCertificate: String? = null
+
+    fun answerPairing(allow: Boolean) {
+        host?.respond(allow)
+        if (!allow) {
+            pairingPeer = null
+            pairingCertificate = null
+        }
+    }
+
+    fun cancelHost() {
+        host?.respond(false)
+        host?.cancel()
+        hostJob?.cancel()
+        host = null
+        hostJob = null
+        pairingInvite = null
+        pairingPeer = null
+        pairingCertificate = null
+    }
+
+    private fun permissionsNeedLan() {
+        notice = "显示配对二维码需要局域网权限"
+    }
+
     override fun onCleared() {
         releaseLink()
         stopSearch()
+        stopHub()
+        cancelHost()
+        live.values.forEach { it.disconnect() }
         session?.disconnect()
     }
 

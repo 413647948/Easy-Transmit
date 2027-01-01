@@ -119,7 +119,7 @@ internal object Notices {
         return NotificationCompat.Builder(context, linkChannel)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Easy-Transmit")
-            .setContentText("正在与 Mac 保持连接")
+            .setContentText("正在与已配对设备保持连接")
             .setOngoing(true)
             .setContentIntent(open(context))
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
