@@ -27,8 +27,8 @@ android {
         applicationId = "io.easytransmit.android"
         minSdk = 26
         targetSdk = 37
-        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 12
-        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.5.7"
+        versionCode = setting("EASY_TRANSMIT_BUILD", "versionCode")?.toInt() ?: 13
+        versionName = setting("EASY_TRANSMIT_VERSION", "versionName") ?: "0.5.8"
         ndk { abiFilters += "arm64-v8a" }
     }
 

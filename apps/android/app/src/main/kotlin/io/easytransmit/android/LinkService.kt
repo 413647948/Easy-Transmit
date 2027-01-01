@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.content.res.Configuration
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -127,36 +126,28 @@ internal object Notices {
             .build()
     }
 
-    fun message(context: Context, title: String, detail: String, action: String, file: Boolean = false) {
+    fun message(context: Context, detail: String) {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
         channels(context)
-        val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-            Configuration.UI_MODE_NIGHT_YES
-        val layout = if (night) R.layout.notice_island_dark else R.layout.notice_island
-        val icon = when {
-            file && night -> R.drawable.ic_notice_file_dark
-            file -> R.drawable.ic_notice_file
-            night -> R.drawable.ic_notice_message_dark
-            else -> R.drawable.ic_notice_message
-        }
-        val views = RemoteViews(context.packageName, layout).apply {
+        val title = "Easy-Transmit · 我的 Mac"
+        val open = open(context)
+        val views = RemoteViews(context.packageName, R.layout.notice_plain).apply {
             setTextViewText(R.id.title, title)
             setTextViewText(R.id.detail, detail)
-            setTextViewText(R.id.action, action)
-            setImageViewResource(R.id.badge, icon)
+            setTextViewText(R.id.action, "打开")
+            setOnClickPendingIntent(R.id.action, open)
         }
         val notification = NotificationCompat.Builder(context, messageChannel)
             .setSmallIcon(R.drawable.ic_stat)
             .setCustomContentView(views)
             .setCustomHeadsUpContentView(views)
             .setCustomBigContentView(views)
-            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setContentTitle(title)
             .setContentText(detail)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
-            .setContentIntent(open(context))
+            .setContentIntent(open)
             .build()
         runCatching { NotificationManagerCompat.from(context).notify(messageId, notification) }
             .onFailure { Diagnostics.warn("notice", "cannot show message", it) }
@@ -166,8 +157,8 @@ internal object Notices {
         val now = android.os.SystemClock.elapsedRealtime()
         received = if (now - receivedAt < 4_500) received + 1 else 1
         receivedAt = now
-        val title = if (received == 1) "收到文件" else "收到 $received 个文件"
-        message(context, title, name, "查看", file = true)
+        val detail = if (received == 1) name else "收到 $received 个文件 · $name"
+        message(context, detail)
     }
 
     private fun open(context: Context): PendingIntent {

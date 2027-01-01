@@ -760,7 +760,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 append(Message(event.value, event.kind == "sent_text"))
                 if (event.kind == "text" && !foreground) {
                     val flat = event.value.replace('\n', ' ').take(300)
-                    Notices.message(getApplication(), "我的 Mac", flat, "打开")
+                    Notices.message(getApplication(), flat)
                 }
             }
             "clipboard" -> applyClipboard(event.value)
