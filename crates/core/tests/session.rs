@@ -35,6 +35,54 @@ async fn sessions(
 }
 
 #[tokio::test]
+async fn a_listener_accepts_each_trusted_device() {
+    let dir = tempdir().unwrap();
+    let mac = identity(&dir.path().join("mac"));
+    let phone = identity(&dir.path().join("phone"));
+    let tablet = identity(&dir.path().join("tablet"));
+    let outsider = identity(&dir.path().join("outsider"));
+    let mac_der = fs::read(dir.path().join("mac/public.der")).unwrap();
+    let phone_der = fs::read(dir.path().join("phone/public.der")).unwrap();
+    let tablet_der = fs::read(dir.path().join("tablet/public.der")).unwrap();
+    let trusted = [phone_der.clone(), tablet_der.clone()];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (accepted, connected) = tokio::join!(
+        mac.accept_any(server, &trusted),
+        phone.connect(client, &mac_der)
+    );
+    assert_eq!(
+        accepted.unwrap().peer_fingerprint(),
+        easy_transmit_core::certificate_fingerprint(&phone_der)
+    );
+    connected.unwrap();
+
+    let client = TcpStream::connect(address).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (accepted, connected) = tokio::join!(
+        mac.accept_any(server, &trusted),
+        tablet.connect(client, &mac_der)
+    );
+    assert_eq!(
+        accepted.unwrap().peer_fingerprint(),
+        easy_transmit_core::certificate_fingerprint(&tablet_der)
+    );
+    connected.unwrap();
+
+    let client = TcpStream::connect(address).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (accepted, connected) = tokio::join!(
+        mac.accept_any(server, &trusted),
+        outsider.connect(client, &mac_der)
+    );
+    assert!(accepted.is_err());
+    assert!(connected.is_err());
+}
+
+#[tokio::test]
 async fn neither_side_accepts_an_unpaired_device() {
     for (client, server) in [(true, false), (false, true)] {
         let dir = tempdir().unwrap();

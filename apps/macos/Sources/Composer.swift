@@ -43,45 +43,55 @@ private struct RoundButton: ButtonStyle {
 
 struct Composer: View {
     @ObservedObject var model: TransferModel
+    var link: PeerLink?
     let attach: () -> Void
     @FocusState private var focused: Bool
 
     private var canSend: Bool {
-        model.connected && !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        link?.connected == true && !(link?.draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             Button(action: attach) { Image(systemName: "paperclip") }
                 .buttonStyle(RoundButton(fill: Theme.tonal, ink: Theme.onTonal))
-                .help(model.connected ? "发送文件" : "添加待发送文件")
-                .accessibilityLabel(model.connected ? "发送文件" : "添加待发送文件")
+                .help(link?.connected == true ? "发送文件" : "添加待发送文件")
+                .accessibilityLabel(link?.connected == true ? "发送文件" : "添加待发送文件")
                 .keyboardShortcut("o")
 
-            TextField("", text: $model.draft, prompt: Text("发消息给Android"), axis: .vertical)
+            TextField("", text: draft, prompt: Text(link.map { "发消息给\($0.device.name)" } ?? "发消息给Android"), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .lineLimit(1...5)
                 .focused($focused)
                 .onSubmit {
-                    model.sendText()
+                    if let link { model.sendText(on: link) }
                     focused = true
                 }
-                .accessibilityLabel("发消息给Android")
+                .accessibilityLabel("发消息")
                 .padding(.horizontal, 16)
                 .padding(.vertical, 9)
                 .frame(minHeight: 36)
                 .background(Theme.fill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture { focused = true }
-                .help(model.connected ? "" : "连接后可发送")
+                .help(link?.connected == true ? "" : "连接后可发送")
 
-            Button(action: model.sendText) { Image(systemName: "arrow.up") }
+            Button {
+                if let link { model.sendText(on: link) }
+            } label: { Image(systemName: "arrow.up") }
                 .buttonStyle(RoundButton(fill: Theme.primary, ink: Theme.onPrimary))
                 .disabled(!canSend)
-                .help(model.connected ? "发送" : "连接后可发送")
+                .help(link?.connected == true ? "发送" : "连接后可发送")
                 .accessibilityLabel("发送")
         }
-        .disabled(model.peer == nil)
+        .disabled(link == nil)
+    }
+
+    private var draft: Binding<String> {
+        Binding(
+            get: { link?.draft ?? "" },
+            set: { link?.draft = $0 }
+        )
     }
 }

@@ -205,7 +205,13 @@ final class IslandController {
                 self?.update(sending: sending, receiving: receiving, queued: outbound.count)
             }.store(in: &observers)
         model.$phase.sink { [weak self] in self?.state.connected = $0 == .connected }.store(in: &observers)
-        model.$devices.sink { [weak self] in self?.state.peer = $0.first?.name ?? "手机" }.store(in: &observers)
+        model.$selectedId.sink { [weak self] id in
+            self?.state.peer = self?.model.link(id)?.device.name ?? self?.model.peer?.name ?? "手机"
+        }.store(in: &observers)
+        model.$frontId.sink { [weak self] id in
+            guard let name = self?.model.link(id)?.device.name else { return }
+            self?.state.peer = name
+        }.store(in: &observers)
         model.$islandEnabled.dropFirst().sink { [weak self] enabled in
             guard let self, !enabled else { return }
             self.reset()
@@ -218,22 +224,21 @@ final class IslandController {
 
     private func handle(_ activity: Activity) {
         guard model.islandEnabled else { return }
-        let peer = model.peer?.name ?? "手机"
         switch activity {
-        case .connected:
+        case .connected(let name):
             // The window already says so when it is in front.
             // Closing the window leaves the app active, so check for the window itself.
             let visible = NSApp.isActive && NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
             guard !visible, state.notice == nil else { return }
-            show(IslandNotice(kind: .connected, title: "已连接", detail: peer))
-        case .text(let text):
+            show(IslandNotice(kind: .connected, title: "已连接", detail: name))
+        case .text(let text, let name):
             let flat = String(text.prefix(300)).replacingOccurrences(of: "\n", with: " ")
-            show(IslandNotice(kind: .text, title: peer, detail: flat))
-        case .received(let url):
+            show(IslandNotice(kind: .text, title: name, detail: flat))
+        case .received(let url, let name):
             var files = [url]
             if let current = state.notice, current.kind == .received { files = current.files + [url] }
             let title = files.count == 1 ? "收到文件" : "收到 \(files.count) 个文件"
-            show(IslandNotice(kind: .received, title: title, detail: url.lastPathComponent, files: files))
+            show(IslandNotice(kind: .received, title: title, detail: "\(name) · \(url.lastPathComponent)", files: files))
         case .sent(let url):
             sentBatch += 1
             lastSent = url.lastPathComponent

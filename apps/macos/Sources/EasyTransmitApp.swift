@@ -19,6 +19,7 @@ enum EasyTransmitApp {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let model = TransferModel()
     private var window: NSWindow?
+    private var chats: [String: NSWindow] = [:]
     private var statusItem: NSStatusItem?
     private var island: IslandController?
     private var observers = Set<AnyCancellable>()
@@ -81,14 +82,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               backing: .buffered, defer: false)
         window.title = "Easy-Transmit"
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: RootView(model: model))
+        let host = NSHostingView(rootView: RootView(model: model, openWindow: { [weak self] id in
+            self?.openChat(id)
+        }))
         host.sizingOptions = []
         window.contentView = host
-        window.contentMinSize = NSSize(width: 560, height: 540)
-        window.setContentSize(NSSize(width: 720, height: 660))
+        window.contentMinSize = NSSize(width: 640, height: 540)
+        window.setContentSize(NSSize(width: 860, height: 660))
         window.center()
         window.setFrameAutosaveName("EasyTransmitMain")
+        window.delegate = self
         return window
+    }
+
+    func openChat(_ id: String) {
+        guard let link = model.link(id), let local = model.local else { return }
+        model.frontId = id
+        if let existing = chats[id] {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = link.device.name
+        window.isReleasedWhenClosed = false
+        window.identifier = NSUserInterfaceItemIdentifier(id)
+        let host = NSHostingView(rootView: ChatWindow(model: model, link: link, local: local))
+        host.sizingOptions = []
+        window.contentView = host
+        window.contentMinSize = NSSize(width: 420, height: 480)
+        window.delegate = self
+        window.center()
+        chats[id] = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     // MARK: Menus
@@ -103,14 +132,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let status = model.peer.map { "\($0.name) · \(model.phase.rawValue)" } ?? "尚未配对手机"
-        menu.addItem(NSMenuItem(title: status, action: nil, keyEquivalent: ""))
-        if model.waiting > 0 {
-            menu.addItem(NSMenuItem(title: "待发送 \(model.waiting) 个文件", action: nil, keyEquivalent: ""))
+        if model.links.isEmpty {
+            menu.addItem(NSMenuItem(title: "尚未配对手机", action: nil, keyEquivalent: ""))
+        } else {
+            for link in model.links {
+                menu.addItem(NSMenuItem(title: "\(link.device.name) · \(link.phase.rawValue)", action: nil, keyEquivalent: ""))
+            }
+        }
+        let waiting = model.links.reduce(0) { $0 + $1.waiting }
+        if waiting > 0 {
+            menu.addItem(NSMenuItem(title: "待发送 \(waiting) 个文件", action: nil, keyEquivalent: ""))
         }
         menu.addItem(.separator())
         menu.addItem(item("打开 Easy-Transmit", #selector(showWindow)))
-        if model.peer != nil { menu.addItem(item("发送文件…", #selector(chooseFiles))) }
+        if !model.links.isEmpty { menu.addItem(item("发送文件…", #selector(chooseFiles))) }
         menu.addItem(item("打开收件箱", #selector(openInbox)))
         menu.addItem(.separator())
         let toggle = item("显示灵动岛", #selector(toggleIsland))
@@ -193,13 +228,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+extension AppDelegate: NSWindowDelegate {
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if let id = window.identifier?.rawValue, model.link(id) != nil {
+            model.frontId = id
+        } else if window === self.window {
+            model.frontId = model.selectedId
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let id = window.identifier?.rawValue else { return }
+        chats[id] = nil
+        if model.frontId == id { model.frontId = model.selectedId }
+    }
+}
+
+private struct ChatWindow: View {
+    @ObservedObject var model: TransferModel
+    @ObservedObject var link: PeerLink
+    let local: LocalSetup
+
+    var body: some View {
+        Conversation(model: model, link: link, local: local, openWindow: nil)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 private struct RootView: View {
     @ObservedObject var model: TransferModel
+    var openWindow: (String) -> Void
 
     var body: some View {
         ZStack {
             if let local = model.local {
-                Conversation(model: model, local: local)
+                Workspace(model: model, local: local, openWindow: openWindow)
             } else if let error = model.setupError {
                 VStack(spacing: 12) {
                     Label("无法准备本机身份", systemImage: "exclamationmark.triangle").font(.headline)

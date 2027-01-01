@@ -7,7 +7,7 @@ struct SettingsSheet: View {
     let local: LocalSetup
     let pair: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var forgetting = false
+    @State private var forgettingId: String?
     @State private var advanced = false
     @State private var address = ""
     @State private var status: String?
@@ -18,20 +18,18 @@ struct SettingsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     section("设备") {
-                        if let peer = model.peer {
-                            HStack {
-                                Label(peer.name, systemImage: "iphone")
-                                Spacer()
-                                Button("忘记此设备…", role: .destructive) { forgetting = true }
-                                    .alert("忘记「\(peer.name)」？", isPresented: $forgetting) {
-                                        Button("取消", role: .cancel) {}
-                                        Button("忘记", role: .destructive, action: model.forget)
-                                    } message: {
-                                        Text("再次连接前需要重新扫码配对。已收到的文件不会删除。")
-                                    }
-                            }
-                        } else {
+                        if model.links.isEmpty {
                             Text("还没有已配对的设备").foregroundStyle(.secondary)
+                        }
+                        ForEach(model.links) { link in
+                            HStack {
+                                Label(link.device.name, systemImage: "iphone")
+                                Spacer()
+                                Text(link.phase.rawValue).font(.caption).foregroundStyle(.secondary)
+                                Button("忘记…", role: .destructive) {
+                                    forgettingId = link.id
+                                }
+                            }
                         }
                         Button("扫码配对新设备…") {
                             dismiss()
@@ -75,6 +73,20 @@ struct SettingsSheet: View {
             .padding(14)
         }
         .frame(width: 480, height: 560)
+        .alert("忘记这台设备？", isPresented: Binding(
+            get: { forgettingId != nil },
+            set: { if !$0 { forgettingId = nil } }
+        )) {
+            Button("取消", role: .cancel) { forgettingId = nil }
+            Button("忘记", role: .destructive) {
+                if let id = forgettingId, let device = model.link(id)?.device {
+                    model.forget(device)
+                }
+                forgettingId = nil
+            }
+        } message: {
+            Text("再次连接前需要重新扫码配对。已收到的文件不会删除。其他已配对设备不受影响。")
+        }
         .onAppear {
             address = model.bindAddress
             model.refreshAddresses()
@@ -91,7 +103,7 @@ struct SettingsSheet: View {
     private var advancedSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             Fingerprint(device: local.device)
-            if let peer = model.peer { Fingerprint(device: peer) }
+            ForEach(model.devices) { device in Fingerprint(device: device) }
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 Text("本机地址").font(.subheadline.bold())

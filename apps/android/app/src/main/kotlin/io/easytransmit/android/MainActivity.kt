@@ -1,7 +1,6 @@
 package io.easytransmit.android
 
 import android.app.DownloadManager
-import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -130,38 +129,30 @@ class MainActivity : ComponentActivity() {
             DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> model.dropping = false
             DragEvent.ACTION_DROP -> {
                 val permission = requestDragAndDropPermissions(event)
-                try {
-                    val uris = buildList {
-                        val clip = event.clipData ?: return@buildList
-                        for (index in 0 until clip.itemCount) {
-                            clip.getItemAt(index).uri?.let(::add)
+                val uris = buildList {
+                    val clip = event.clipData ?: return@buildList
+                    for (index in 0 until clip.itemCount) {
+                        val item = clip.getItemAt(index)
+                        item.uri?.let(::add)
+                        if (item.uri == null) {
+                            val raw = item.coerceToText(this@MainActivity)?.toString()?.trim().orEmpty()
+                            if (raw.startsWith("content:") || raw.startsWith("file:")) add(Uri.parse(raw))
                         }
                     }
-                    val text = event.clipData?.takeIf { uris.isEmpty() && it.itemCount > 0 }
-                        ?.getItemAt(0)?.coerceToText(this)?.toString()
-                    model.acceptDrop(uris, text)
-                } finally {
-                    permission?.release()
-                    model.dropping = false
                 }
+                val text = event.clipData?.takeIf { uris.isEmpty() && it.itemCount > 0 }
+                    ?.getItemAt(0)?.coerceToText(this)?.toString()
+                model.dropping = false
+                model.acceptDrop(uris, text) { permission?.release() }
             }
         }
         return true
     }
 
     private fun acceptsDrop(event: DragEvent): Boolean {
-        val description = event.clipDescription ?: return false
-        if (description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
-            description.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML) ||
-            description.hasMimeType("text/*")
-        ) return true
-        for (index in 0 until description.mimeTypeCount) {
-            val type = description.getMimeType(index)
-            if (type != ClipDescription.MIMETYPE_TEXT_URILIST) return true
-        }
-        return event.clipData?.let { clip ->
-            (0 until clip.itemCount).any { clip.getItemAt(it).uri != null }
-        } == true
+        // Tablet file managers often advertise only text/uri-list, and clip data
+        // is withheld until the drop. Accept the drag and inspect it then.
+        return event.clipDescription != null
     }
 
     // Drop the share extras so rotation or process recreation does not send the same items again.

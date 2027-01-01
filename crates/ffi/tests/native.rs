@@ -1,6 +1,8 @@
 use std::{fs, path::Path, time::Duration};
 
-use easy_transmit_ffi::{TransferEvent, TransferSession, local_certificate, peer_fingerprint};
+use easy_transmit_ffi::{
+    TransferEvent, TransferHub, TransferSession, local_certificate, peer_fingerprint,
+};
 use tokio::time::{sleep, timeout};
 
 async fn next(session: &TransferSession, kind: &str) -> TransferEvent {
@@ -25,6 +27,90 @@ async fn next(session: &TransferSession, kind: &str) -> TransferEvent {
 
 fn path(dir: &Path, name: &str) -> String {
     dir.join(name).to_str().unwrap().to_owned()
+}
+
+async fn next_hub_session(hub: &TransferHub) -> std::sync::Arc<TransferSession> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(session) = hub.poll_session() {
+                return session;
+            }
+            if let Some(event) = hub.next_event() {
+                assert!(
+                    !matches!(event.kind.as_str(), "closed" | "error"),
+                    "{event:?}"
+                );
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("accepted session")
+}
+
+#[tokio::test]
+async fn a_hub_keeps_two_trusted_devices_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mac = path(root, "mac");
+    let phone = path(root, "phone");
+    let tablet = path(root, "tablet");
+    let mac_code = local_certificate(mac.clone()).unwrap();
+    let phone_code = local_certificate(phone.clone()).unwrap();
+    let tablet_code = local_certificate(tablet.clone()).unwrap();
+    let hub = TransferHub::new(mac, path(root, "in"), "127.0.0.1:0".into()).unwrap();
+    hub.set_peers(vec![phone_code.clone(), tablet_code.clone()])
+        .unwrap();
+    let addr = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = hub.next_event() {
+                if event.kind == "listening" {
+                    return event.value;
+                }
+                assert!(
+                    !matches!(event.kind.as_str(), "closed" | "error"),
+                    "{event:?}"
+                );
+            } else {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
+    .expect("listening");
+
+    let phone_client = TransferSession::new(
+        phone,
+        mac_code.clone(),
+        path(root, "phone-out"),
+        addr.clone(),
+        false,
+    )
+    .unwrap();
+    let phone_server = next_hub_session(&hub).await;
+    next(&phone_server, "connected").await;
+    next(&phone_client, "connected").await;
+
+    let tablet_client =
+        TransferSession::new(tablet, mac_code, path(root, "tablet-out"), addr, false).unwrap();
+    let tablet_server = next_hub_session(&hub).await;
+    next(&tablet_server, "connected").await;
+    next(&tablet_client, "connected").await;
+    assert_eq!(phone_server.peer(), peer_fingerprint(phone_code).unwrap());
+    assert_eq!(tablet_server.peer(), peer_fingerprint(tablet_code).unwrap());
+
+    phone_client.send_text("手机".into()).unwrap();
+    tablet_client.send_text("平板".into()).unwrap();
+    assert_eq!(next(&phone_server, "text").await.value, "手机");
+    assert_eq!(next(&tablet_server, "text").await.value, "平板");
+    phone_server.send_text("给手机".into()).unwrap();
+    tablet_server.send_text("给平板".into()).unwrap();
+    assert_eq!(next(&phone_client, "text").await.value, "给手机");
+    assert_eq!(next(&tablet_client, "text").await.value, "给平板");
+
+    hub.disconnect();
+    phone_server.disconnect();
+    tablet_server.disconnect();
 }
 
 #[test]

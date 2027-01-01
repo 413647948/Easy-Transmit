@@ -97,9 +97,10 @@ internal class TransferFiles(private val context: Context) {
     }
 
     suspend fun stage(uri: Uri, directory: File): File {
-        require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+        val source = if (uri.scheme == "file") uri.path?.let(::File) else null
+        require(uri.scheme == ContentResolver.SCHEME_CONTENT || source?.isFile == true)
         val column = OpenableColumns.DISPLAY_NAME
-        val displayName = resolver.query(uri, arrayOf(column), null, null, null)?.use {
+        val displayName = if (source != null) source.name else resolver.query(uri, arrayOf(column), null, null, null)?.use {
             val index = it.getColumnIndex(column)
             if (index >= 0 && it.moveToFirst()) it.getString(index) else null
         }
@@ -112,8 +113,9 @@ internal class TransferFiles(private val context: Context) {
         val file = File(directory, name)
         require(file.canonicalFile.parentFile == directory.canonicalFile)
         check(file.createNewFile())
-        checkNotNull(resolver.openInputStream(uri)).use { input ->
-            file.outputStream().use { input.streamInto(it) }
+        val input = source?.inputStream() ?: checkNotNull(resolver.openInputStream(uri))
+        input.use { stream ->
+            file.outputStream().use { stream.streamInto(it) }
         }
         return file
     }

@@ -23,12 +23,33 @@ struct Message: Identifiable {
 
 /// Things worth announcing outside the main window.
 enum Activity {
-    case connected
-    case text(String)
-    case received(URL)
+    case connected(String)
+    case text(String, String)
+    case received(URL, String)
     case sent(URL)
     case queued(Int)
     case problem(String)
+}
+
+/// One paired Android device, with its own chat, queue and live session.
+@MainActor
+final class PeerLink: ObservableObject, Identifiable {
+    let device: Device
+    var id: String { device.id }
+    @Published var phase = TransferModel.Phase.listening
+    @Published var messages: [Message] = []
+    @Published var outbound: [URL] = []
+    @Published var sending: TransferEvent?
+    @Published var receiving: TransferEvent?
+    @Published var cancelling = false
+    @Published var draft = ""
+    var session: TransferSession?
+    var failures = 0
+    var connectedAt = Date()
+
+    var connected: Bool { phase == .connected }
+    var waiting: Int { max(0, outbound.count - (sending == nil ? 0 : 1)) }
+    var nextFile: URL? { waiting > 0 ? outbound[outbound.count - waiting] : nil }
 }
 
 @MainActor
@@ -47,6 +68,10 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     @Published private(set) var local: LocalSetup?
     @Published private(set) var setupError: String?
     @Published private(set) var devices: [Device] = []
+    @Published private(set) var links: [PeerLink] = []
+    @Published var selectedId: String?
+    /// Device whose chat window is in front. Dock and island drops go there.
+    @Published var frontId: String?
     @Published private(set) var phase = Phase.idle
     @Published private(set) var endpoint = ""
     @Published private(set) var addresses: [String] = []
@@ -55,11 +80,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     @Published private(set) var receiving: TransferEvent?
     @Published private(set) var cancelling = false
     @Published private(set) var discoveryUnavailable = false
-    // The head of the queue is the file in flight, if any. It stays queued
-    // until the peer confirms it or the user cancels.
-    @Published private(set) var outbound: [URL] = [] {
-        didSet { persistQueue() }
-    }
+    @Published private(set) var outbound: [URL] = []
     @Published private(set) var usbDevice: String?
     @Published private(set) var usb = false
     /// Why the listener could not start. Shown inline while retrying.
@@ -82,12 +103,11 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private var preparing = false
     private var early: [URL] = []
 
-    private var session: TransferSession?
+    private var hub: TransferHub?
     private var polling: Task<Void, Never>?
     private var advertisement: NetService?
     private var advertised = false
     private var failures = 0
-    private var connectedAt = Date()
     private var retry: Task<Void, Never>?
     private var lastError: String?
     private var usbLink: UsbLink?
@@ -98,18 +118,26 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     private var applyingClipboard = false
     private var clipboardCount = NSPasteboard.general.changeCount
     private var pairing = false
+    private var linkObservers: [String: AnyCancellable] = [:]
 
-    var peer: Device? { devices.first }
-    var active: Bool { phase != .idle }
-    var connected: Bool { phase == .connected }
-    var waiting: Int { max(0, outbound.count - (sending == nil ? 0 : 1)) }
-    var nextFile: URL? { waiting > 0 ? outbound[outbound.count - waiting] : nil }
+    var peer: Device? { link(selectedId)?.device ?? devices.first }
+    var selectedLink: PeerLink? { link(selectedId) ?? links.first }
+    var targetLink: PeerLink? { link(frontId) ?? selectedLink }
+    var active: Bool { hub != nil }
+    var connected: Bool { links.contains { $0.connected } }
+    var waiting: Int { selectedLink?.waiting ?? 0 }
+    var nextFile: URL? { selectedLink?.nextFile }
 
     /// The port phones should dial, honouring a custom address.
     var port: UInt16 {
         let bound = phase == .listening && !usb ? endpoint : bindAddress
         return bound.split(separator: ":").last.flatMap { UInt16($0) }.flatMap { $0 == 0 ? nil : $0 }
             ?? Self.transferPort
+    }
+
+    func link(_ id: String?) -> PeerLink? {
+        guard let id else { return nil }
+        return links.first { $0.id == id }
     }
 
     func prepare() async {
@@ -124,11 +152,11 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             }.value
             local = setup
             devices = setup.trusted
+            links = devices.map { makeLink($0, setup: setup) }
+            selectedId = links.first?.id
+            frontId = selectedId
+            mirror()
             Diagnostics.info("app", "identity ready, \(devices.count) paired devices")
-            if let peer {
-                messages = History.load(from: setup.history, peer: peer.id)
-                outbound = Queue.load(from: setup.queue, peer: peer.id)
-            }
             refreshAddresses()
             watchNetwork()
             resume()
@@ -170,9 +198,9 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         pathMonitor = monitor
     }
 
-    /// Accept the paired phone whenever the app is open.
+    /// Accept every paired phone whenever the app is open.
     func resume() {
-        guard !active, !pairing, peer != nil else { return }
+        guard !active, !pairing, !devices.isEmpty else { return }
         failures = 0
         problem = nil
         open()
@@ -194,7 +222,6 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
 
     func beginPairing() {
         pairing = true
-        stop()
     }
 
     func endPairing() {
@@ -203,58 +230,99 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         resume()
     }
 
-    // Only the first remembered device is ever passed to Rust.
     func select(_ device: Device) {
-        guard let local, device.id != local.device.id else { return }
-        if peer?.id != device.id {
-            stop()
-            messages = History.load(from: local.history, peer: device.id)
-            draft = ""
-            outbound = Queue.load(from: local.queue, peer: device.id)
-        }
-        devices = [device] + devices.filter { $0.id != device.id }
-        local.trusted = devices
-        resume()
+        guard device.id != local?.device.id else { return }
+        selectedId = device.id
+        frontId = device.id
+        mirror()
     }
 
     func listenAfterPairing(_ phone: Device, overUsb: Bool) {
         guard let local, phone.id != local.device.id else { return }
         Diagnostics.info("pairing", "saved device \(phone.id.prefix(8)) usb=\(overUsb)")
-        stop()
-        usb = overUsb
         pairing = false
+        if overUsb != usb {
+            stop()
+            usb = overUsb
+        }
+        if links.contains(where: { $0.id == phone.id }) == false {
+            devices.append(phone)
+            local.trusted = devices
+            links.append(makeLink(phone, setup: local))
+        }
         select(devices.first { $0.id == phone.id } ?? phone)
+        publishPeers()
         resume()
     }
 
     func forget() {
-        guard let local, let peer else { return }
-        Diagnostics.info("app", "forgot device \(peer.id.prefix(8))")
-        stop()
-        History.remove(from: local.history, peer: peer.id)
-        Queue.remove(from: local.queue, peer: peer.id)
-        devices.removeFirst()
+        if let peer { forget(peer) }
+    }
+
+    func forget(_ device: Device) {
+        guard let local, let index = links.firstIndex(where: { $0.id == device.id }) else { return }
+        Diagnostics.info("app", "forgot device \(device.id.prefix(8))")
+        let link = links[index]
+        link.session?.disconnect()
+        link.session = nil
+        History.remove(from: local.history, peer: device.id)
+        Queue.remove(from: local.queue, peer: device.id)
+        links.remove(at: index)
+        devices.removeAll { $0.id == device.id }
         local.trusted = devices
-        messages = devices.first.map { History.load(from: local.history, peer: $0.id) } ?? []
-        draft = ""
-        outbound = devices.first.map { Queue.load(from: local.queue, peer: $0.id) } ?? []
-        resume()
+        linkObservers[device.id] = nil
+        if selectedId == device.id { selectedId = links.first?.id }
+        if frontId == device.id { frontId = selectedId }
+        mirror()
+        publishPeers()
+        if devices.isEmpty { stop() }
+    }
+
+    private func makeLink(_ device: Device, setup: LocalSetup) -> PeerLink {
+        let link = PeerLink(device: device)
+        link.messages = History.load(from: setup.history, peer: device.id)
+        link.outbound = Queue.load(from: setup.queue, peer: device.id)
+        linkObservers[device.id] = link.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+            self?.mirror()
+        }
+        return link
+    }
+
+    private func mirror() {
+        let link = targetLink
+        messages = link?.messages ?? []
+        outbound = link?.outbound ?? []
+        sending = link?.sending
+        receiving = link?.receiving
+        cancelling = link?.cancelling ?? false
+        draft = link?.draft ?? ""
+        if devices.isEmpty {
+            phase = .idle
+        } else if links.contains(where: \.connected) {
+            phase = .connected
+        } else if links.contains(where: { $0.phase == .recovering }) {
+            phase = .recovering
+        } else if hub != nil {
+            phase = .listening
+        }
     }
 
     private func open() {
         retry?.cancel()
         retry = nil
-        guard let local, let peer else { return }
+        guard let local, !devices.isEmpty else { return }
         lastError = nil
         do {
-            session = try TransferSession(identityDir: local.identity.path,
-                                          peerCertificate: peer.certificate,
-                                          inbox: local.inbox.path,
-                                          address: usb ? Usb.address : bindAddress,
-                                          listen: true)
-            if phase != .recovering { phase = .starting }
+            let hub = try TransferHub(identityDir: local.identity.path,
+                                      inbox: local.inbox.path,
+                                      address: usb ? Usb.address : bindAddress)
+            try hub.setPeers(certificates: devices.map(\.certificate))
+            self.hub = hub
+            phase = .starting
+            for link in links where !link.connected { link.phase = .listening }
             polling = Task { [weak self] in
-                while !Task.isCancelled, self?.session != nil {
+                while !Task.isCancelled, self?.hub != nil {
                     self?.drain()
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
@@ -262,16 +330,32 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         } catch {
             lastError = explanation(error)
             Diagnostics.warn("session", "cannot open: \(explanation(error))")
-            sessionEnded(interrupted: false)
+            listenerEnded()
+        }
+    }
+
+    private func publishPeers() {
+        guard let hub else { return }
+        do {
+            try hub.setPeers(certificates: devices.map(\.certificate))
+        } catch {
+            Diagnostics.warn("session", "cannot update paired devices: \(explanation(error))")
         }
     }
 
     private func stop() {
         retry?.cancel()
         retry = nil
-        endSession()
+        endListener()
         phase = .idle
         problem = nil
+        for link in links {
+            link.phase = .idle
+            link.sending = nil
+            link.receiving = nil
+            link.cancelling = false
+        }
+        mirror()
     }
 
     func shutdown() {
@@ -283,7 +367,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         Diagnostics.flush()
     }
 
-    private func endSession() {
+    private func endListener() {
         stopAdvertising()
         polling?.cancel()
         polling = nil
@@ -292,18 +376,21 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         Usb.close(usbLink)
         usbLink = nil
         usbDevice = nil
-        session?.disconnect()
-        session = nil
-        // A file the user already cancelled must not come back later.
-        if cancelling, sending != nil, !outbound.isEmpty { outbound.removeFirst() }
-        sending = nil
-        receiving = nil
-        cancelling = false
+        hub?.disconnect()
+        hub = nil
+        for link in links {
+            if link.cancelling, link.sending != nil, !link.outbound.isEmpty {
+                link.outbound.removeFirst()
+                persist(link)
+            }
+            link.session?.disconnect()
+            link.session = nil
+        }
         endpoint = ""
     }
 
-    private func queuedNotice(_ prefix: String) -> String {
-        outbound.isEmpty ? prefix : "\(prefix)。未发完的文件会在连接后继续"
+    private func queuedNotice(_ link: PeerLink, _ prefix: String) -> String {
+        link.outbound.isEmpty ? prefix : "\(prefix)。未发完的文件会在连接后继续"
     }
 
     private func openUsb() {
@@ -321,43 +408,49 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             } catch {
                 guard let self, !Task.isCancelled, !self.connected else { return }
                 self.lastError = explanation(error)
-                self.sessionEnded(interrupted: false)
+                self.listenerEnded()
             }
         }
     }
 
     // The listener always comes back; failures only slow the retries down.
-    private func sessionEnded(interrupted: Bool) {
-        let wasConnected = connected
+    private func listenerEnded() {
         let error = lastError
         lastError = nil
-        endSession()
+        endListener()
         Diagnostics.drain()
-        var delay: UInt64 = 0
-        if wasConnected {
-            if Date().timeIntervalSince(connectedAt) > 30 { failures = 0 }
-            if interrupted || error != nil {
-                failures += 1
-                append(.notice(queuedNotice(error ?? "连接中断，正在等待手机重新连接")))
-                phase = .recovering
-                if failures > 1 { delay = UInt64(min(1 << min(failures - 1, 2), 4)) }
-            } else {
-                failures = 0
-                append(.notice(queuedNotice("手机已断开")))
-                phase = .starting
-            }
-        } else {
-            failures += 1
-            problem = error ?? "暂时无法等待手机连接"
-            phase = .idle
-            delay = UInt64(min(1 << min(failures, 4), 15))
-        }
+        failures += 1
+        problem = error ?? "暂时无法等待手机连接"
+        phase = .idle
+        let delay = UInt64(min(1 << min(failures, 4), 15))
         retry = Task { [weak self] in
-            // Let the previous listener release its port.
             try? await Task.sleep(nanoseconds: 200_000_000 + delay * 1_000_000_000)
             guard let self, !Task.isCancelled else { return }
             self.open()
         }
+    }
+
+    private func peerEnded(_ link: PeerLink, interrupted: Bool, error: String?) {
+        let wasConnected = link.connected
+        link.session = nil
+        link.sending = nil
+        link.receiving = nil
+        link.cancelling = false
+        if wasConnected {
+            if Date().timeIntervalSince(link.connectedAt) > 30 { link.failures = 0 }
+            if interrupted || error != nil {
+                link.failures += 1
+                append(link, .notice(queuedNotice(link, error ?? "连接中断，正在等待重新连接")))
+                link.phase = .recovering
+            } else {
+                link.failures = 0
+                append(link, .notice(queuedNotice(link, "设备已断开")))
+                link.phase = .listening
+            }
+        } else {
+            link.phase = hub == nil ? .idle : .listening
+        }
+        mirror()
     }
 
     // Use only the transfer listener's bound port (including an OS-assigned
@@ -409,6 +502,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     var summary: String {
         "phase=\(phase) usb=\(usb) endpoint=\(endpoint) bind=\(bindAddress) " +
             "addresses=\(addresses.joined(separator: ",")) paired=\(devices.count) " +
+            "connected=\(links.filter(\.connected).count) " +
             "local=\(local?.device.id.prefix(8) ?? "-") peer=\(peer?.id.prefix(8) ?? "-") queued=\(outbound.count)"
     }
 
@@ -423,18 +517,22 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     private func publishClipboard(force: Bool = false) {
-        guard clipboardSharing, connected, let session, !applyingClipboard else { return }
+        guard clipboardSharing, connected, !applyingClipboard else { return }
         let board = NSPasteboard.general
         if !force && board.changeCount == clipboardCount { return }
         clipboardCount = board.changeCount
         guard let text = board.string(forType: .string), !text.isEmpty, text != lastClipboard,
               text.utf8.count <= 256 * 1024 else { return }
-        do {
-            try session.sendClipboard(text: text)
-            lastClipboard = text
-        } catch {
-            Diagnostics.warn("clipboard", "cannot send clipboard: \(explanation(error))")
+        var sent = false
+        for link in links where link.connected {
+            do {
+                try link.session?.sendClipboard(text: text)
+                sent = true
+            } catch {
+                Diagnostics.warn("clipboard", "cannot send clipboard: \(explanation(error))")
+            }
         }
+        if sent { lastClipboard = text }
     }
 
     private func applyClipboard(_ text: String) {
@@ -446,14 +544,21 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
         clipboardCount = board.changeCount
         lastClipboard = text
         applyingClipboard = false
+        publishClipboard(force: true)
     }
 
     func sendText() {
-        guard connected, let session, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return }
+        if let link = selectedLink { sendText(on: link) }
+    }
+
+    func sendText(on link: PeerLink) {
+        let text = link.draft
+        guard link.connected, let session = link.session,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         do {
-            try session.sendText(text: draft)
-            draft = ""
+            try session.sendText(text: text)
+            link.draft = ""
+            mirror()
         } catch {
             Diagnostics.warn("transfer", "send text failed: \(explanation(error))")
             failure = explanation(error)
@@ -467,7 +572,7 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             early += urls
             return
         }
-        guard peer != nil else {
+        guard let link = targetLink else {
             activity.send(.problem("请先配对手机"))
             return
         }
@@ -476,8 +581,8 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
             activity.send(.problem("暂不支持发送文件夹"))
             return
         }
-        if !connected { activity.send(.queued(count)) }
-        sendFiles(urls)
+        if !link.connected { activity.send(.queued(count)) }
+        sendFiles(urls, on: link)
     }
 
     /// Received files still in the inbox, including those older than the history.
@@ -490,12 +595,15 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func clearHistory(trashInbox: Bool) {
+        if let link = selectedLink { clearHistory(link, trashInbox: trashInbox) }
+    }
+
+    func clearHistory(_ link: PeerLink, trashInbox: Bool) {
         guard let local else { return }
         Diagnostics.info("app", "cleared history trashInbox=\(trashInbox)")
-        if let peer {
-            messages = []
-            History.remove(from: local.history, peer: peer.id)
-        }
+        link.messages = []
+        History.remove(from: local.history, peer: link.id)
+        mirror()
         guard trashInbox else { return }
         var failed = 0
         for file in inboxFiles() {
@@ -514,131 +622,187 @@ final class TransferModel: NSObject, ObservableObject, NetServiceDelegate {
     }
 
     func sendFiles(_ urls: [URL]) {
-        guard peer != nil else {
+        guard let link = selectedLink else {
             failure = "请先选择已配对的设备"
             return
         }
+        sendFiles(urls, on: link)
+    }
+
+    func sendFiles(_ urls: [URL], on link: PeerLink) {
         let accepted = urls.filter(Queue.isSendable)
         guard !accepted.isEmpty else {
             failure = "请拖入或选择普通文件，暂不支持文件夹"
             return
         }
-        Diagnostics.info("transfer", "queued \(accepted.count) files, skipped \(urls.count - accepted.count)")
-        outbound.append(contentsOf: accepted)
-        pump()
+        Diagnostics.info("transfer", "queued \(accepted.count) files for \(link.id.prefix(8)), skipped \(urls.count - accepted.count)")
+        link.outbound.append(contentsOf: accepted)
+        persist(link)
+        pump(link)
         if !active { resume() }
+        mirror()
     }
 
     func cancelFile() {
-        guard sending != nil, !cancelling else { return }
-        cancelling = true
-        outbound = Array(outbound.prefix(1))
-        session?.cancelFile()
+        if let link = selectedLink { cancelFile(link) }
+    }
+
+    func cancelFile(_ link: PeerLink) {
+        guard link.sending != nil, !link.cancelling else { return }
+        link.cancelling = true
+        link.outbound = Array(link.outbound.prefix(1))
+        persist(link)
+        link.session?.cancelFile()
+        mirror()
     }
 
     func clearQueue() {
-        outbound = sending == nil ? [] : Array(outbound.prefix(1))
+        if let link = selectedLink { clearQueue(link) }
     }
 
-    private func pump() {
-        guard connected, sending == nil, let session else { return }
-        while let url = outbound.first {
+    func clearQueue(_ link: PeerLink) {
+        link.outbound = link.sending == nil ? [] : Array(link.outbound.prefix(1))
+        persist(link)
+        mirror()
+    }
+
+    private func pump(_ link: PeerLink) {
+        guard link.connected, link.sending == nil, let session = link.session else { return }
+        while let url = link.outbound.first {
             guard Queue.isSendable(url) else {
-                outbound.removeFirst()
-                append(.notice("找不到文件，已跳过：\(url.lastPathComponent)"))
+                link.outbound.removeFirst()
+                persist(link)
+                append(link, .notice("找不到文件，已跳过：\(url.lastPathComponent)"))
                 continue
             }
             do {
                 try session.sendFile(path: url.path)
-                sending = TransferEvent(kind: "sending", value: url.path, transferred: 0, total: 0)
+                link.sending = TransferEvent(kind: "sending", value: url.path, transferred: 0, total: 0)
             } catch {
                 Diagnostics.warn("transfer", "cannot start sending: \(explanation(error))")
-                // The link is going down; the file stays queued for the next session.
             }
+            mirror()
             return
         }
     }
 
-    private func persistQueue() {
-        guard let local, let peer else { return }
-        Queue.save(outbound, to: local.queue, peer: peer.id)
+    private func persist(_ link: PeerLink) {
+        guard let local else { return }
+        Queue.save(link.outbound, to: local.queue, peer: link.id)
     }
 
-    private func append(_ content: Message.Content, outgoing: Bool = false) {
-        if messages.count >= History.limit { messages.removeFirst() }
-        messages.append(Message(content: content, outgoing: outgoing))
+    private func append(_ link: PeerLink, _ content: Message.Content, outgoing: Bool = false) {
+        if link.messages.count >= History.limit { link.messages.removeFirst() }
+        link.messages.append(Message(content: content, outgoing: outgoing))
         if case .notice = content { return }
-        if let local, let peer { History.save(messages, to: local.history, peer: peer.id) }
+        if let local { History.save(link.messages, to: local.history, peer: link.id) }
+    }
+
+    private func attach(_ session: TransferSession) {
+        let id = session.peer()
+        guard let link = link(id) else {
+            session.disconnect()
+            return
+        }
+        if let previous = link.session, previous !== session {
+            previous.disconnect()
+        }
+        link.session = session
     }
 
     private func drain() {
         Diagnostics.drain()
-        // Yield to the UI even if the producer continuously fills its queue.
-        for _ in 0..<64 {
-            guard let event = session?.nextEvent() else { return }
+        guard let hub else { return }
+        for _ in 0..<16 {
+            guard let session = hub.pollSession() else { break }
+            attach(session)
+        }
+        for _ in 0..<32 {
+            guard let event = hub.nextEvent() else { break }
             switch event.kind {
             case "listening":
                 endpoint = event.value
+                failures = 0
                 if usb {
                     openUsb()
                 } else {
-                    phase = .listening
+                    phase = connected ? .connected : .listening
                     problem = nil
                     refreshAddresses()
                     advertiseListener()
                 }
+            case "error":
+                lastError = event.value
+            case "closed":
+                if hub === self.hub { listenerEnded() }
+                return
+            default:
+                break
+            }
+        }
+        for link in links {
+            drain(link)
+        }
+        mirror()
+    }
+
+    private func drain(_ link: PeerLink) {
+        guard let session = link.session else { return }
+        var lastError: String?
+        for _ in 0..<64 {
+            guard let event = session.nextEvent() else { break }
+            switch event.kind {
             case "connected":
-                stopAdvertising()
-                phase = .connected
-                endpoint = usb ? "USB" : event.value
-                problem = nil
-                connectedAt = Date()
-                append(.notice("已与 \(peer?.name ?? "对方") 建立加密连接"))
-                activity.send(.connected)
-                pump()
+                link.phase = .connected
+                link.connectedAt = Date()
+                append(link, .notice("已与 \(link.device.name) 建立加密连接"))
+                activity.send(.connected(link.device.name))
+                pump(link)
                 watchClipboard()
                 publishClipboard(force: true)
             case "clipboard":
                 applyClipboard(event.value)
             case "text", "sent_text":
-                append(.text(event.value), outgoing: event.kind == "sent_text")
-                if event.kind == "text" { activity.send(.text(event.value)) }
+                append(link, .text(event.value), outgoing: event.kind == "sent_text")
+                if event.kind == "text" { activity.send(.text(event.value, link.device.name)) }
             case "sending":
-                if sending != nil { sending = event }
+                if link.sending != nil { link.sending = event }
             case "receiving":
-                receiving = event
+                link.receiving = event
             case "sent", "cancelled", "rejected", "failed":
-                sending = nil
-                cancelling = false
-                if !outbound.isEmpty { outbound.removeFirst() }
+                link.sending = nil
+                link.cancelling = false
+                if !link.outbound.isEmpty { link.outbound.removeFirst() }
+                persist(link)
                 let file = URL(fileURLWithPath: event.value)
                 switch event.kind {
                 case "sent":
-                    failures = 0
-                    append(.file(file), outgoing: true)
+                    link.failures = 0
+                    append(link, .file(file), outgoing: true)
                     activity.send(.sent(file))
-                case "cancelled": append(.notice("已取消发送：\(file.lastPathComponent)"))
+                case "cancelled": append(link, .notice("已取消发送：\(file.lastPathComponent)"))
                 case "failed":
-                    append(.notice("无法读取文件或文件名不受支持，已跳过：\(file.lastPathComponent)"))
+                    append(link, .notice("无法读取文件或文件名不受支持，已跳过：\(file.lastPathComponent)"))
                     activity.send(.problem("无法读取文件，已跳过"))
                 default:
-                    append(.notice("对方已有同名文件：\(file.lastPathComponent)"))
+                    append(link, .notice("对方已有同名文件：\(file.lastPathComponent)"))
                     activity.send(.problem("对方已有同名文件"))
                 }
-                pump()
+                pump(link)
             case "received":
-                failures = 0
-                receiving = nil
-                append(.file(URL(fileURLWithPath: event.value)))
-                activity.send(.received(URL(fileURLWithPath: event.value)))
+                link.failures = 0
+                link.receiving = nil
+                append(link, .file(URL(fileURLWithPath: event.value)))
+                activity.send(.received(URL(fileURLWithPath: event.value), link.device.name))
             case "peer_cancelled":
-                receiving = nil
-                append(.notice("对方已取消发送"))
+                link.receiving = nil
+                append(link, .notice("对方已取消发送"))
             case "error":
-                stopAdvertising()
                 lastError = event.value
             case "closed":
-                sessionEnded(interrupted: event.value == "interrupted")
+                if link.session === session {
+                    peerEnded(link, interrupted: event.value == "interrupted", error: lastError)
+                }
                 return
             default:
                 break

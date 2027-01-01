@@ -2,9 +2,79 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct Conversation: View {
+struct Workspace: View {
     @ObservedObject var model: TransferModel
     let local: LocalSetup
+    var openWindow: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if !model.links.isEmpty {
+                deviceList.frame(width: 196)
+                Divider()
+            }
+            if let link = model.selectedLink {
+                Conversation(model: model, link: link, local: local, openWindow: openWindow)
+            } else {
+                Conversation(model: model, link: nil, local: local, openWindow: openWindow)
+            }
+        }
+    }
+
+    private var deviceList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("设备").font(.headline).padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 8)
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(model.links) { link in
+                        DeviceRow(link: link, selected: model.selectedId == link.id) {
+                            model.select(link.device)
+                        } open: {
+                            openWindow(link.id)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+            Spacer(minLength: 0)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct DeviceRow: View {
+    @ObservedObject var link: PeerLink
+    let selected: Bool
+    let choose: () -> Void
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: choose) {
+            HStack(spacing: 8) {
+                Circle().fill(link.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(link.device.name).lineLimit(1)
+                    Text(link.phase.rawValue).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(selected ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("在新窗口打开", action: open)
+        }
+    }
+}
+
+struct Conversation: View {
+    @ObservedObject var model: TransferModel
+    var link: PeerLink?
+    let local: LocalSetup
+    var openWindow: ((String) -> Void)?
     @State private var choosingFile = false
     @State private var scanning = false
     @State private var pairAfterSettings = false
@@ -16,21 +86,19 @@ struct Conversation: View {
             HStack(spacing: 10) {
                 Circle().fill(statusColor).frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 3) {
-                    if model.devices.count > 1, let peer = model.peer {
-                        Menu(peer.name) {
-                            ForEach(model.devices) { device in
-                                Button(device.label) { model.select(device) }
-                            }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                    } else {
-                        Text(model.peer?.name ?? "Easy-Transmit").font(.headline)
-                    }
-                    Text(model.usb ? "\(model.phase.rawValue) · USB" : model.phase.rawValue)
+                    Text(link?.device.name ?? "Easy-Transmit").font(.headline)
+                    Text(model.usb ? "\(link?.phase.rawValue ?? model.phase.rawValue) · USB" : (link?.phase.rawValue ?? model.phase.rawValue))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if let link, let openWindow {
+                    Button {
+                        openWindow(link.id)
+                    } label: {
+                        Label("新窗口", systemImage: "macwindow.badge.plus")
+                    }
+                    .help("在新窗口打开")
+                }
                 Button {
                     tipping = true
                 } label: {
@@ -67,24 +135,26 @@ struct Conversation: View {
                 .padding(.bottom, 10)
             }
             Divider()
-            if model.messages.isEmpty {
+            if link?.messages.isEmpty ?? true {
                 welcome.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 history
             }
-            if let event = model.receiving {
+            if let event = link?.receiving {
                 TransferRow(event: event)
             }
-            if let event = model.sending {
-                TransferRow(event: event, cancelling: model.cancelling, cancel: model.cancelFile)
+            if let event = link?.sending {
+                TransferRow(event: event, cancelling: link?.cancelling ?? false) {
+                    if let link { model.cancelFile(link) }
+                }
             }
-            if let next = model.nextFile {
+            if let link, let next = link.nextFile {
                 HStack(spacing: 12) {
-                    Label("待发送 \(model.waiting) 个 · \(next.lastPathComponent)", systemImage: "clock")
+                    Label("待发送 \(link.waiting) 个 · \(next.lastPathComponent)", systemImage: "clock")
                         .lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    if !model.connected { Text("连接后自动发送").foregroundStyle(.secondary) }
-                    Button("清空", action: model.clearQueue)
+                    if !link.connected { Text("连接后自动发送").foregroundStyle(.secondary) }
+                    Button("清空") { model.clearQueue(link) }
                 }
                 .font(.caption)
                 .padding(.horizontal, 18)
@@ -132,12 +202,12 @@ struct Conversation: View {
     }
 
     private var dropHint: String {
-        if model.connected { return "松开即可发送文件" }
-        return model.peer == nil ? "请先配对设备" : "松开后加入待发送队列"
+        if link?.connected == true { return "松开即可发送文件" }
+        return link == nil ? "请先配对设备" : "松开后加入待发送队列"
     }
 
     private var welcomeHint: String {
-        if model.connected { return "把文件拖进这个窗口、程序坞图标或屏幕顶部，即可发送到手机。" }
+        if link?.connected == true { return "把文件拖进这个窗口、程序坞图标或屏幕顶部，即可发送到这台设备。" }
         let how = model.usb ? "请在手机的「设置 → 高级设置」里点「通过 USB 连接」。" :
             "让 Mac 连上手机热点或同一个 Wi-Fi，在手机上打开 Easy-Transmit 就会自动连接。"
         return how + "现在也可以先把文件拖进来排队。"
@@ -150,7 +220,7 @@ struct Conversation: View {
             for provider in providers {
                 if let url = await droppedFile(provider) { urls.append(url) }
             }
-            model.sendFiles(urls)
+            if let link { model.sendFiles(urls, on: link) }
         }
         return true
     }
@@ -164,8 +234,8 @@ struct Conversation: View {
     }
 
     private var statusColor: Color {
-        if model.connected { return .green }
-        return model.active ? .orange : .gray
+        if link?.connected == true { return .green }
+        return link != nil || model.active ? .orange : .gray
     }
 
     private var welcome: some View {
@@ -174,13 +244,13 @@ struct Conversation: View {
                 .resizable()
                 .frame(width: 88, height: 88)
                 .accessibilityHidden(true)
-            if model.peer == nil {
+            if link == nil {
                 Text("在两台设备之间互传").font(.title2.bold())
                 Text("让 Mac 连上手机热点或同一个 Wi-Fi，用手机扫描本机二维码，再点「允许」。之后打开两端应用就会自动连接。")
                     .foregroundStyle(.secondary)
                 scanButton
             } else {
-                Text(model.active ? model.phase.rawValue : "已完成配对").font(.title2.bold())
+                Text(link?.phase.rawValue ?? "已完成配对").font(.title2.bold())
                 Text(welcomeHint)
                     .foregroundStyle(.secondary)
             }
@@ -193,24 +263,25 @@ struct Conversation: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 14) {
-                    ForEach(model.messages) { message in
+                    ForEach(link?.messages ?? []) { message in
                         MessageRow(message: message)
                     }
                 }
                 .padding(20)
             }
-            .onChange(of: model.messages.last?.id) { id in
+            .onChange(of: link?.messages.last?.id) { id in
                 if let id { proxy.scrollTo(id, anchor: .bottom) }
             }
         }
     }
 
     private var composer: some View {
-        Composer(model: model) { choosingFile = true }
+        Composer(model: model, link: link) { choosingFile = true }
             .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data],
                           allowsMultipleSelection: true) { result in
                 switch result {
-                case .success(let urls): model.sendFiles(urls)
+                case .success(let urls):
+                    if let link { model.sendFiles(urls, on: link) }
                 case .failure(let error):
                     Diagnostics.warn("transfer", "file importer failed: \(error)")
                     model.failure = explanation(error)
@@ -239,7 +310,9 @@ struct Conversation: View {
         let finish: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .alertFirstButtonReturn else { return }
             let trash = !files.isEmpty && alert.suppressionButton?.state == .on
-            withAnimation(.easeOut(duration: 0.2)) { model.clearHistory(trashInbox: trash) }
+            withAnimation(.easeOut(duration: 0.2)) {
+                if let link { model.clearHistory(link, trashInbox: trash) }
+            }
         }
         if let window = NSApp.keyWindow {
             alert.beginSheetModal(for: window, completionHandler: finish)

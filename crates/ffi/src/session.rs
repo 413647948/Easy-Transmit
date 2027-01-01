@@ -63,6 +63,7 @@ enum Command {
 pub struct TransferSession {
     commands: mpsc::Sender<Command>,
     state: Arc<State>,
+    peer: String,
 }
 
 #[derive(Default)]
@@ -195,6 +196,11 @@ impl TransferSession {
         // cancel_file() remains the explicit way to abandon the current transfer.
         self.state.stop.cancel();
     }
+
+    /// Fingerprint of the device on this session.
+    pub fn peer(&self) -> String {
+        self.peer.clone()
+    }
 }
 
 enum Route {
@@ -216,6 +222,7 @@ impl TransferSession {
         let handle = Arc::new(Self {
             commands,
             state: state.clone(),
+            peer: easy_transmit_core::certificate_fingerprint(&peer),
         });
         std::thread::Builder::new()
             .name("easy-transmit".into())
@@ -285,6 +292,54 @@ impl TransferSession {
         Ok(handle)
     }
 
+    /// Run an already authenticated session. The hub keeps the listener.
+    pub(crate) fn adopt(session: Session, inbox: String, remote: SocketAddr) -> Arc<Self> {
+        let state = Arc::new(State::default());
+        let (commands, rx) = mpsc::channel(16);
+        let handle = Arc::new(Self {
+            commands,
+            state: state.clone(),
+            peer: session.peer_fingerprint().to_owned(),
+        });
+        std::thread::Builder::new()
+            .name("easy-transmit".into())
+            .spawn(move || {
+                state.connected.store(true, Ordering::Release);
+                log::info("session", format!("connected to {remote}"));
+                state.emit(TransferEvent::new("connected", remote.to_string()));
+                let result = Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| {
+                        runtime.block_on(exchange(&state, session, PathBuf::from(inbox), rx))
+                    });
+                state.connected.store(false, Ordering::Release);
+                let reason = match result {
+                    Ok(()) => {
+                        log::info("session", "closed");
+                        ""
+                    }
+                    Err(_) if state.stop.is_cancelled() => {
+                        log::info("session", "closed locally");
+                        ""
+                    }
+                    Err(error) if is_interruption(&error) => {
+                        log::warn("session", format!("interrupted: {error:#}"));
+                        "interrupted"
+                    }
+                    Err(error) => {
+                        log::warn("session", format!("failed: {error:#}"));
+                        state.emit(TransferEvent::new("error", format!("{error:#}")));
+                        ""
+                    }
+                };
+                state.emit(TransferEvent::new("closed", reason));
+            })
+            .expect("session thread");
+        handle
+    }
+
     fn enqueue(&self, command: Command) -> Result<(), TransferError> {
         if !self.state.connected.load(Ordering::Acquire) || self.state.stop.is_cancelled() {
             return Err(TransferError::new("设备未连接"));
@@ -302,7 +357,7 @@ impl Drop for TransferSession {
 }
 
 // A listener that was just cancelled may hold the port for a moment longer.
-async fn bind(address: SocketAddr) -> Result<TcpListener> {
+pub(crate) async fn bind(address: SocketAddr) -> Result<TcpListener> {
     let mut attempts = 0;
     loop {
         match TcpListener::bind(address).await {

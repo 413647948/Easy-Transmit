@@ -437,25 +437,27 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         if (enabled) publishClipboard()
     }
 
-    fun acceptDrop(uris: List<Uri>, text: String?) {
+    fun acceptDrop(uris: List<Uri>, text: String?, finished: () -> Unit = {}) {
         dropping = false
         val files = uris.distinct().take(maxPicked)
         if (files.isNotEmpty()) {
             Diagnostics.info("transfer", "dropped ${files.size} files")
             if (uris.size > maxPicked) notice = "一次最多发送 $maxPicked 个文件，已添加前 $maxPicked 个"
-            enqueue(files, "无法读取拖入的文件")
+            enqueue(files, "无法读取拖入的文件", finished)
             if (paused) reconnect() else wake.trySend(Unit)
             return
         }
         val dropped = text?.trim().orEmpty()
         if (dropped.isEmpty()) {
             notice = "没有可发送的拖入内容"
+            finished()
             return
         }
         sharedText = dropped.take(256 * 1024)
         persistQueue()
         flushShare()
         if (!connected) notice = if (trusted || busy) shareNotice else "已收下分享，配对并连接 Mac 后发送"
+        finished()
     }
 
     fun setForeground(visible: Boolean) {
@@ -898,8 +900,11 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         flushShare()
     }
 
-    private fun enqueue(uris: List<Uri>, failure: String) {
-        if (uris.isEmpty()) return
+    private fun enqueue(uris: List<Uri>, failure: String, finished: () -> Unit = {}) {
+        if (uris.isEmpty()) {
+            finished()
+            return
+        }
         val previous = copyJobs.lastOrNull()
         preparing = true
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
@@ -927,6 +932,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 copyJobs.remove(coroutineContext.job)
                 preparing = copyJobs.isNotEmpty()
+                finished()
             }
         }
         copyJobs.add(job)

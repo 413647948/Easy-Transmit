@@ -3,9 +3,11 @@ use std::{fs, path::Path};
 use base64::prelude::*;
 use easy_transmit_core::Identity;
 
+mod hub;
 mod invitation;
 mod session;
 mod usb;
+pub use hub::TransferHub;
 pub use invitation::{PairingClient, PairingHost, PairingInfo, parse_invitation};
 pub use session::{TransferEvent, TransferSession, rename_duplicate_files};
 pub use usb::UsbLink;
@@ -41,7 +43,7 @@ pub fn local_certificate(identity_dir: String) -> Result<String, TransferError> 
     Ok(BASE64_STANDARD.encode(identity.public_certificate()))
 }
 
-fn decode_peer(certificate: &str) -> Result<Vec<u8>, TransferError> {
+pub(crate) fn decode_peer(certificate: &str) -> Result<Vec<u8>, TransferError> {
     if certificate.len() > 4096 {
         return Err(TransferError::new("配对码过长"));
     }

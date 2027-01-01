@@ -38,6 +38,12 @@ pub struct Session {
     pub(crate) peer: String,
 }
 
+impl Session {
+    pub fn peer_fingerprint(&self) -> &str {
+        &self.peer
+    }
+}
+
 /// A certificate proposal is not a transfer session. Only the normal, mutually
 /// authenticated transport can read or write user data.
 pub struct PendingPair {
@@ -175,10 +181,20 @@ impl Identity {
     }
 
     pub async fn accept(&self, socket: TcpStream, peer: &[u8]) -> Result<Session> {
+        self.accept_any(socket, &[peer.to_vec()]).await
+    }
+
+    /// Accept a client whose certificate is exactly one of the trusted peers.
+    pub async fn accept_any(&self, socket: TcpStream, peers: &[Vec<u8>]) -> Result<Session> {
         tune(&socket)?;
+        ensure!(!peers.is_empty(), "没有已配对设备");
         let provider = Arc::new(aws_lc_rs::default_provider());
+        let mut roots = RootCertStore::empty();
+        for peer in peers {
+            roots.add(CertificateDer::from(peer.as_slice()))?;
+        }
         let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(trust(peer)?), provider.clone())
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()?;
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])?
@@ -186,7 +202,32 @@ impl Identity {
             .with_single_cert(vec![self.certificate.clone()], self.key.clone_key().into())?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        handshake(async { Ok(acceptor.accept(socket).await?.into()) }, peer).await
+        let trusted = peers.to_vec();
+        timeout(Duration::from_secs(10), async {
+            let mut stream: TlsStream<TcpStream> = acceptor.accept(socket).await?.into();
+            let (_, state) = stream.get_ref();
+            let leaf = state
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|cert| cert.as_ref());
+            let peer = trusted
+                .iter()
+                .find(|peer| leaf == Some(peer.as_slice()))
+                .context("unexpected peer certificate")?;
+            check_peer(state, peer, ALPN)?;
+            stream.write_u32(PROTOCOL_VERSION).await?;
+            stream.flush().await?;
+            ensure!(
+                stream.read_u32().await? == PROTOCOL_VERSION,
+                "incompatible protocol version"
+            );
+            Ok(Session {
+                stream,
+                peer: certificate_fingerprint(peer),
+            })
+        })
+        .await
+        .context("pairing timed out")?
     }
 
     pub async fn connect(&self, socket: TcpStream, peer: &[u8]) -> Result<Session> {
