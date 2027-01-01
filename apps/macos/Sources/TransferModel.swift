@@ -35,7 +35,7 @@ enum Activity {
 @MainActor
 final class PeerLink: ObservableObject, Identifiable {
     let device: Device
-    var id: String { device.id }
+    nonisolated let id: String
     @Published var phase = TransferModel.Phase.listening
     @Published var messages: [Message] = []
     @Published var outbound: [URL] = []
@@ -50,6 +50,11 @@ final class PeerLink: ObservableObject, Identifiable {
     var connected: Bool { phase == .connected }
     var waiting: Int { max(0, outbound.count - (sending == nil ? 0 : 1)) }
     var nextFile: URL? { waiting > 0 ? outbound[outbound.count - waiting] : nil }
+
+    init(device: Device) {
+        self.device = device
+        self.id = device.id
+    }
 }
 
 @MainActor
