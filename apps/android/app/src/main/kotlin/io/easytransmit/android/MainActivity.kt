@@ -38,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -57,7 +58,6 @@ class MainActivity : ComponentActivity() {
         model.offerShare(intent)
         consumeShare()
         enableEdgeToEdge()
-        window.decorView.setOnDragListener { _, event -> onDrag(event) }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -92,6 +92,8 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(colorScheme = colors) { App(model) }
         }
+        // Compose replaces the content child, so the drop target is attached after setContent.
+        window.decorView.post { attachDropTarget() }
     }
 
     override fun onStart() {
@@ -106,8 +108,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Samsung multi-window and pop-up view can replace the content view.
+        attachDropTarget()
         // Covers permissions changed in a dialog or a split screen.
         model.refreshPermissions()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        attachDropTarget()
+    }
+
+    private fun attachDropTarget() {
+        val listener = android.view.View.OnDragListener { _, event -> onDrag(event) }
+        fun attach(view: android.view.View?) {
+            view?.setOnDragListener(listener)
+        }
+        attach(window.decorView)
+        val content = findViewById<android.view.ViewGroup>(android.R.id.content)
+        attach(content)
+        if (content != null) {
+            for (index in 0 until content.childCount) attach(content.getChildAt(index))
+        }
     }
 
     override fun onStop() {
@@ -124,24 +146,19 @@ class MainActivity : ComponentActivity() {
 
     private fun onDrag(event: DragEvent): Boolean {
         when (event.action) {
-            DragEvent.ACTION_DRAG_STARTED -> return acceptsDrop(event)
+            DragEvent.ACTION_DRAG_STARTED -> {
+                val accepted = acceptsDrop(event)
+                Diagnostics.info("transfer", "drag started accepted=$accepted types=${event.clipDescription?.mimeTypeCount ?: 0}")
+                return accepted
+            }
             DragEvent.ACTION_DRAG_ENTERED, DragEvent.ACTION_DRAG_LOCATION -> model.dropping = true
             DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> model.dropping = false
             DragEvent.ACTION_DROP -> {
                 val permission = requestDragAndDropPermissions(event)
-                val uris = buildList {
-                    val clip = event.clipData ?: return@buildList
-                    for (index in 0 until clip.itemCount) {
-                        val item = clip.getItemAt(index)
-                        item.uri?.let(::add)
-                        if (item.uri == null) {
-                            val raw = item.coerceToText(this@MainActivity)?.toString()?.trim().orEmpty()
-                            if (raw.startsWith("content:") || raw.startsWith("file:")) add(Uri.parse(raw))
-                        }
-                    }
-                }
+                val uris = droppedUris(event)
                 val text = event.clipData?.takeIf { uris.isEmpty() && it.itemCount > 0 }
                     ?.getItemAt(0)?.coerceToText(this)?.toString()
+                Diagnostics.info("transfer", "drop uris=${uris.size} text=${!text.isNullOrBlank()}")
                 model.dropping = false
                 model.acceptDrop(uris, text) { permission?.release() }
             }
@@ -149,10 +166,28 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
+    private fun droppedUris(event: DragEvent): List<Uri> {
+        val clip = event.clipData ?: return emptyList()
+        return buildList {
+            for (index in 0 until clip.itemCount) {
+                val item = clip.getItemAt(index)
+                item.uri?.let(::add)
+                item.intent?.data?.let(::add)
+                item.intent?.clipData?.let { nested ->
+                    for (nestedIndex in 0 until nested.itemCount) nested.getItemAt(nestedIndex).uri?.let(::add)
+                }
+                val raw = item.text?.toString()?.trim().orEmpty().ifEmpty {
+                    item.coerceToText(this@MainActivity)?.toString()?.trim().orEmpty()
+                }
+                raw.lineSequence().map { it.trim() }.filter { it.startsWith("content:") || it.startsWith("file:") }
+                    .forEach { add(Uri.parse(it)) }
+            }
+        }.distinct()
+    }
+
     private fun acceptsDrop(event: DragEvent): Boolean {
-        // Tablet file managers often advertise only text/uri-list, and clip data
-        // is withheld until the drop. Accept the drag and inspect it then.
-        return event.clipDescription != null
+        // Samsung My Files can start a drag with no MIME list. Clip data arrives only on drop.
+        return event.action == DragEvent.ACTION_DRAG_STARTED
     }
 
     // Drop the share extras so rotation or process recreation does not send the same items again.
@@ -178,6 +213,8 @@ private fun App(model: TransferModel) {
     var chooser by rememberSaveable { mutableStateOf(false) }
     var cleaning by rememberSaveable { mutableStateOf(false) }
     var tipping by rememberSaveable { mutableStateOf(false) }
+    var devicesOpen by rememberSaveable { mutableStateOf(false) }
+    val wide = LocalConfiguration.current.screenWidthDp >= 700
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         // The scanned text is only ever parsed as an invitation.
@@ -187,7 +224,7 @@ private fun App(model: TransferModel) {
     }
     val permissions = rememberPermissions(model,
         onCamera = {
-            if (page == Page.Home && !model.trusted) {
+            if (page == Page.Home) {
                 Diagnostics.info("pairing", "scanner opened")
                 scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                     .setPrompt("扫描 Mac 上的 Easy-Transmit 配对二维码")
@@ -229,13 +266,20 @@ private fun App(model: TransferModel) {
 
     Box(Modifier.fillMaxSize()) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Row(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+        if (page == Page.Home && wide && devicesOpen) {
+            DevicePanel(model, docked = true, close = { devicesOpen = false }, pair = { permissions.camera() })
+        }
         Column(
-            Modifier.safeDrawingPadding().imePadding().wrapContentWidth()
+            Modifier.weight(1f).wrapContentWidth()
                 .widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 16.dp)
         ) {
             if (page == Page.Home) {
                 Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { devicesOpen = !devicesOpen }) {
+                            Glyph(R.drawable.ic_laptop, if (devicesOpen) "收起设备" else "设备")
+                        }
                         Text("Easy-Transmit", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         IconButton(onClick = { tipping = true }) {
@@ -276,11 +320,22 @@ private fun App(model: TransferModel) {
                     close = { page = Page.Home },
                     send = { model.filesChosen(it); page = Page.Home },
                     system = { chooser = true })
-                model.active || model.trusted -> Conversation(model, permissions, pick, export)
                 model.scannedMac != null || model.awaitingLan -> WaitingForMac(model, permissions)
+                model.active || model.trusted -> Conversation(model, permissions, pick, export)
                 model.localCode.isNotEmpty() -> Pairing(model, permissions)
             }
         }
+        }
+    }
+    if (page == Page.Home && !wide && devicesOpen) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f)).clickable { devicesOpen = false })
+        DevicePanel(
+            model,
+            docked = false,
+            close = { devicesOpen = false },
+            pair = { devicesOpen = false; permissions.camera() },
+            modifier = Modifier.align(Alignment.CenterStart).safeDrawingPadding()
+        )
     }
     if (model.dropping) {
         Box(
@@ -471,7 +526,8 @@ private fun ConnectionBar(model: TransferModel) {
                     Glyph(R.drawable.ic_laptop, null, 18.dp, MaterialTheme.colorScheme.onPrimaryContainer)
                 }
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                    Text(if (ready && onHotspot && !model.overUsb) "我的 Mac · 本机热点" else "我的 Mac",
+                    Text(
+                        if (ready && onHotspot && !model.overUsb) "${model.currentMacLabel} · 本机热点" else model.currentMacLabel,
                         style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(7.dp).background(dot, CircleShape))
@@ -543,6 +599,10 @@ private fun ColumnScope.Conversation(
         onDispose { view.keepScreenOn = false }
     }
     ConnectionBar(model)
+    val activity = context as? android.app.Activity
+    if (activity?.isInMultiWindowMode == true) {
+        Hint("把文件拖进这个窗口，即可发送到当前这台 Mac。", Modifier.padding(top = 8.dp))
+    }
     if (!model.lanAllowed && !model.active) {
         Spacer(Modifier.height(8.dp))
         Banner("连接 Mac 需要局域网权限", "去设置", permissions.lan)
@@ -636,4 +696,64 @@ private fun TransferProgress(progress: Progress, cancel: (() -> Unit)? = null) {
     }
     if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
     else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun DevicePanel(
+    model: TransferModel,
+    docked: Boolean,
+    close: () -> Unit,
+    pair: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val width = if (docked) 280.dp else 300.dp
+    Surface(
+        modifier.width(width).fillMaxHeight(),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shadowElevation = if (docked) 0.dp else 8.dp
+    ) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("设备", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                IconButton(onClick = close) { Glyph(R.drawable.ic_close, "收起设备") }
+            }
+            if (model.peers.isEmpty()) {
+                Hint("还没有已配对的 Mac。配对后会出现在这里。", Modifier.padding(vertical = 8.dp))
+            } else {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    model.peers.forEach { mac ->
+                        val current = mac.fingerprint == model.peerPrint
+                        val status = when {
+                            current && model.connected && !model.closing -> "已连接"
+                            current && (model.active || model.searching) -> "正在连接"
+                            current -> "当前对话"
+                            else -> "点按打开对话"
+                        }
+                        Surface(
+                            Modifier.fillMaxWidth().clickable {
+                                model.selectMac(mac.fingerprint)
+                                if (!docked) close()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (current) MaterialTheme.colorScheme.secondaryContainer
+                            else MaterialTheme.colorScheme.surface
+                        ) {
+                            Row(Modifier.padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Glyph(R.drawable.ic_laptop, null)
+                                Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                                    Text(mac.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(status, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (model.peers.isEmpty()) Spacer(Modifier.weight(1f))
+            TextButton(onClick = pair, enabled = !model.busy && model.scannedMac == null) {
+                Text("配对新的 Mac")
+            }
+        }
+    }
 }

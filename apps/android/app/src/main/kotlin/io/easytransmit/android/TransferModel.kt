@@ -42,6 +42,14 @@ import uniffi.easy_transmit_ffi.renameDuplicateFiles
 
 /** `file` names a copy still in the private inbox; `saved` is where it was published. */
 internal data class Message(val text: String, val mine: Boolean, val file: String? = null, val saved: String? = null)
+internal data class PairedMac(
+    val certificate: String,
+    val fingerprint: String,
+    val address: String,
+    val name: String,
+) {
+    val label: String get() = name.ifBlank { "Mac · ${fingerprint.take(8)}" }
+}
 internal data class Progress(val title: String, val done: ULong = 0u, val total: ULong = 0u)
 
 // The Mac maps this loopback port through `adb reverse` over the USB cable.
@@ -66,7 +74,7 @@ internal class ScannedMac(
 internal class TransferModel(app: Application) : AndroidViewModel(app) {
     private val files = TransferFiles(app)
     private val preferences by lazy { app.getSharedPreferences("devices", Context.MODE_PRIVATE) }
-    // Kept apart from `devices`, which is cleared whenever trust changes.
+    // Kept apart from `devices`, which stores the paired Macs.
     private val settings = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val context: Context get() = getApplication()
     var localCode by mutableStateOf("")
@@ -97,6 +105,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         private set
     var trusted by mutableStateOf(false)
         private set
+    var peers by mutableStateOf<List<PairedMac>>(emptyList())
+        private set
+    val currentMacLabel: String
+        get() = peers.firstOrNull { it.fingerprint == peerPrint }?.label ?: "我的 Mac"
     var busy by mutableStateOf(true)
         private set
     var notice by mutableStateOf<String?>(null)
@@ -185,10 +197,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 localCode = code
                 localPrint = fingerprint
                 // Bind the pin to this installation's identity, not to the IP address.
-                val saved = withContext(Dispatchers.IO) { preferences.getString(code, null) }
-                if (saved != null) {
-                    address = saved.substringAfter('\n', "")
-                    validateCode(saved.substringBefore('\n'))
+                val savedPeers = withContext(Dispatchers.IO) { loadPeers(code) }
+                peers = savedPeers
+                val selected = withContext(Dispatchers.IO) { preferences.getString("selected", null) }
+                val current = savedPeers.firstOrNull { it.fingerprint == selected } ?: savedPeers.firstOrNull()
+                if (current != null) {
+                    address = current.address
+                    validateCode(current.certificate)
                     trusted = peerPrint.isNotEmpty()
                     if (trusted) {
                         messages.clear()
@@ -196,6 +211,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                             History.load(files.history, peerPrint)
                         })
                     }
+                    if (preferences.getString("peers", null).isNullOrBlank()) persistPeers()
                 }
                 restoreQueue()
                 Diagnostics.info("app", "ready paired=$trusted queued=${outbound.size} pending=${inbox.size}")
@@ -215,7 +231,7 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private val canPair get() = !busy && !trusted && !active && localCode.isNotEmpty()
+    private val canPair get() = !busy && !waitingForMac && localCode.isNotEmpty()
 
     // The QR code pins the Mac's certificate and carries a one-time secret,
     // so the request goes out at once and the Mac's owner approves it.
@@ -231,6 +247,12 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
             ScannedMac(text, info.certificate, fingerprint, info.address)
         } catch (e: Exception) {
             report(e, "无效的配对邀请，请重新扫描 Mac 上的二维码")
+            return
+        }
+        if (peers.any { it.fingerprint == mac.fingerprint }) {
+            Diagnostics.info("pairing", "already paired ${mac.fingerprint.take(8)}")
+            selectMac(mac.fingerprint)
+            notice = "已打开这台 Mac 的对话"
             return
         }
         Diagnostics.info("pairing", "scanned invitation for ${mac.address}")
@@ -352,7 +374,8 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     fun forget() {
         if (busy || !trusted || localCode.isEmpty()) return
-        Diagnostics.info("app", "forgot device ${peerPrint.take(8)}")
+        val forgotten = peerPrint
+        Diagnostics.info("app", "forgot device ${forgotten.take(8)}")
         releaseLink()
         stopSearch()
         browsed = emptyList()
@@ -361,8 +384,78 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 disconnect()
                 while (active) delay(50)
             }
-            saveTrust(null, "", "")
+            stopCopies()
+            outbound.clear()
+            sharedText = null
+            messages.clear()
+            draft = ""
+            val remaining = peers.filterNot { it.fingerprint == forgotten }
+            withContext(Dispatchers.IO) {
+                History.remove(files.history, forgotten)
+                Queue.remove(files.queue, forgotten)
+            }
+            peers = remaining
+            val next = remaining.firstOrNull()
+            if (next == null) saveTrust(null, "", "")
+            else openMac(next)
         }
+    }
+
+    fun selectMac(fingerprint: String) {
+        val target = peers.firstOrNull { it.fingerprint == fingerprint } ?: return
+        if (busy || (target.fingerprint == peerPrint && trusted)) return
+        Diagnostics.info("app", "selected device ${fingerprint.take(8)}")
+        persistQueue()
+        persistHistory()
+        releaseLink()
+        stopSearch()
+        viewModelScope.launch {
+            if (active) {
+                disconnect()
+                while (active) delay(50)
+            }
+            openMac(target)
+        }
+    }
+
+    private fun openMac(target: PairedMac) {
+        peerCode = target.certificate
+        peerPrint = target.fingerprint
+        address = target.address
+        trusted = true
+        paused = false
+        draft = ""
+        messages.clear()
+        outbound.clear()
+        sharedText = null
+        persistPeers()
+        viewModelScope.launch {
+            messages.addAll(withContext(Dispatchers.IO) { History.load(files.history, target.fingerprint) })
+            restoreQueue()
+            resumeSearch()
+        }
+    }
+
+    private fun loadPeers(local: String): List<PairedMac> {
+        val stored = preferences.getString("peers", null)
+        if (!stored.isNullOrBlank()) {
+            return stored.lineSequence().mapNotNull { line ->
+                val parts = line.split('\t')
+                if (parts.size < 3) null
+                else PairedMac(parts[1], parts[0], parts[2], parts.getOrElse(3) { "" })
+            }.toList()
+        }
+        val saved = preferences.getString(local, null) ?: return emptyList()
+        val certificate = saved.substringBefore('\n')
+        val fingerprint = runCatching { peerFingerprint(certificate) }.getOrNull() ?: return emptyList()
+        return listOf(PairedMac(certificate, fingerprint, saved.substringAfter('\n', ""), "我的 Mac"))
+    }
+
+    private fun persistPeers() {
+        val body = peers.joinToString("\n") {
+            listOf(it.fingerprint, it.certificate, it.address, it.name).joinToString("\t")
+        }
+        preferences.edit().putString("peers", body).putString("selected", peerPrint).apply()
     }
 
     private fun saveTrust(code: String?, fingerprint: String, target: String, autoConnect: Boolean = false) {
@@ -370,34 +463,50 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val compact = code?.filterNot { it.isWhitespace() }
-                val record = compact?.let { "$it\n$target" }
-                val key = localCode
                 val previous = peerPrint
-                check(withContext(Dispatchers.IO) {
-                    preferences.edit().clear().putString(key, record).commit()
-                })
-                peerCode = compact.orEmpty()
-                peerPrint = fingerprint
-                address = target
-                trusted = compact != null
-                if (!trusted) {
+                if (compact == null) {
+                    peerCode = ""
+                    peerPrint = ""
+                    address = ""
+                    trusted = false
+                    peers = emptyList()
+                    persistPeers()
                     stopCopies()
                     messages.clear()
                     draft = ""
                     outbound.clear()
                     sharedText = null
                     withContext(Dispatchers.IO) {
-                        History.remove(files.history, previous)
-                        Queue.remove(files.queue, previous)
+                        if (previous.isNotEmpty()) {
+                            History.remove(files.history, previous)
+                            Queue.remove(files.queue, previous)
+                        }
                         files.pruneOutgoing(emptyList())
                     }
                 } else {
+                    if (active) {
+                        disconnect()
+                        while (active) delay(50)
+                    }
+                    if (trusted) {
+                        persistQueue()
+                        persistHistory()
+                    }
+                    val name = peers.firstOrNull { it.fingerprint == fingerprint }?.name
+                        ?: if (peers.isEmpty()) "我的 Mac" else "Mac · ${fingerprint.take(8)}"
+                    val saved = PairedMac(compact, fingerprint, target, name)
+                    peers = peers.filterNot { it.fingerprint == fingerprint } + saved
+                    peerCode = compact
+                    peerPrint = fingerprint
+                    address = target
+                    trusted = true
+                    persistPeers()
                     messages.clear()
+                    outbound.clear()
                     messages.addAll(withContext(Dispatchers.IO) {
                         History.load(files.history, fingerprint)
                     })
-                    // Keep anything shared before pairing.
-                    persistQueue()
+                    restoreQueue()
                 }
                 notice = null
             } catch (e: Exception) {
@@ -754,7 +863,10 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
                 viewModelScope.launch {
                     networks = withContext(Dispatchers.IO) { localNetworks(getApplication()) }
                 }
-                preferences.edit().putString(localCode, "$peerCode\n$address").apply()
+                peers = peers.map {
+                    if (it.fingerprint == peerPrint) it.copy(address = address) else it
+                }
+                persistPeers()
                 flushShare()
                 publishClipboard()
             }
@@ -1153,11 +1265,13 @@ internal class TransferModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun restoreQueue() {
         val peer = if (trusted) peerPrint else ""
+        val prints = (peers.map { it.fingerprint } + peer).filter { it.isNotEmpty() }.distinct()
         val (saved, text) = withContext(Dispatchers.IO) {
-            val saved = Queue.load(files.queue, peer, files.outgoing) {
-                runCatching { files.sendableInPlace(it) }.getOrDefault(false)
-            }
-            files.pruneOutgoing(saved)
+            val readable = { file: File -> runCatching { files.sendableInPlace(file) }.getOrDefault(false) }
+            val saved = Queue.load(files.queue, peer, files.outgoing, readable)
+            // Other paired Macs keep their own staged copies.
+            val keep = prints.flatMap { Queue.load(files.queue, it, files.outgoing, readable) }
+            files.pruneOutgoing(keep)
             saved to Queue.loadText(files.queue, peer)
         }
         outbound.addAll(0, saved)

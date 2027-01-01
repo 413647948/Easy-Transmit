@@ -39,16 +39,35 @@ internal fun ColumnScope.SettingsPage(model: TransferModel, permissions: Permiss
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card {
             Title("设备")
-            if (model.trusted) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            if (model.peers.isEmpty()) Hint("还没有已配对的设备")
+            model.peers.forEach { mac ->
+                val current = mac.fingerprint == model.peerPrint
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = !current) {
+                        model.selectMac(mac.fingerprint)
+                        close()
+                    },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Glyph(R.drawable.ic_laptop, null)
-                    Text("我的 Mac", Modifier.weight(1f).padding(start = 10.dp))
-                    TextButton(onClick = { model.reconnect(); close() }, enabled = !model.closing) { Text("重新连接") }
+                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Text(mac.label)
+                        Text(
+                            if (current && model.connected) "当前对话 · 已连接" else if (current) "当前对话" else "点按打开对话",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (current) {
+                        TextButton(onClick = { model.reconnect(); close() }, enabled = !model.closing) { Text("重新连接") }
+                    }
                 }
+            }
+            if (model.trusted) {
                 TextButton(onClick = { forgetting = true }, contentPadding = PaddingValues(0.dp)) {
-                    Text("忘记此设备", color = MaterialTheme.colorScheme.error)
+                    Text("忘记当前 Mac", color = MaterialTheme.colorScheme.error)
                 }
-            } else Hint("还没有已配对的设备")
+            }
         }
         Card {
             Title("剪切板")
@@ -122,7 +141,7 @@ internal fun ColumnScope.SettingsPage(model: TransferModel, permissions: Permiss
     if (forgetting) {
         AlertDialog(
             onDismissRequest = { forgetting = false },
-            title = { Text("忘记这台 Mac？") },
+            title = { Text("忘记当前这台 Mac？") },
             text = { Text("下次连接需要重新扫码配对，待发送的文件会被清除。已收到的文件会保留。") },
             confirmButton = {
                 TextButton(onClick = { model.forget(); forgetting = false; close() }) { Text("忘记") }
