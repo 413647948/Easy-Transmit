@@ -129,10 +129,8 @@ internal object Notices {
     fun message(context: Context, detail: String) {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
         channels(context)
-        val title = "Easy-Transmit · 我的 Mac"
         val open = open(context)
         val views = RemoteViews(context.packageName, R.layout.notice_plain).apply {
-            setTextViewText(R.id.title, title)
             setTextViewText(R.id.detail, detail)
             setTextViewText(R.id.action, "打开")
             setOnClickPendingIntent(R.id.action, open)
@@ -142,7 +140,6 @@ internal object Notices {
             .setCustomContentView(views)
             .setCustomHeadsUpContentView(views)
             .setCustomBigContentView(views)
-            .setContentTitle(title)
             .setContentText(detail)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
