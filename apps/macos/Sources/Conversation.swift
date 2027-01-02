@@ -75,6 +75,7 @@ struct Conversation: View {
     var link: PeerLink?
     let local: LocalSetup
     var openWindow: ((String) -> Void)?
+    var showsTools = true
     @State private var choosingFile = false
     @State private var scanning = false
     @State private var pairAfterSettings = false
@@ -91,36 +92,38 @@ struct Conversation: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    tipping = true
-                } label: {
-                    Label("打赏", systemImage: "cup.and.saucer")
-                }
-                .help("向作者表示心意")
-                if let link, let openWindow {
+                if showsTools {
                     Button {
-                        openWindow(link.id)
+                        tipping = true
                     } label: {
-                        Label("新窗口", systemImage: "macwindow.badge.plus")
+                        Label("打赏", systemImage: "cup.and.saucer")
                     }
-                    .help("在新窗口打开")
+                    .help("向作者表示心意")
+                    if let link, let openWindow {
+                        Button {
+                            openWindow(link.id)
+                        } label: {
+                            Label("新窗口", systemImage: "macwindow.badge.plus")
+                        }
+                        .help("在新窗口打开")
+                    }
+                    Button {
+                        NSWorkspace.shared.open(local.inbox)
+                    } label: {
+                        Label("收件箱", systemImage: "tray")
+                    }
+                    .help("收件箱")
+                    Button(action: confirmCleanup) {
+                        Label("清理", systemImage: "trash")
+                    }
+                    .help("清理聊天记录")
+                    Button {
+                        model.showSettings = true
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
+                    .help("设置")
                 }
-                Button {
-                    NSWorkspace.shared.open(local.inbox)
-                } label: {
-                    Label("收件箱", systemImage: "tray")
-                }
-                .help("收件箱")
-                Button(action: confirmCleanup) {
-                    Label("清理", systemImage: "trash")
-                }
-                .help("清理聊天记录")
-                Button {
-                    model.showSettings = true
-                } label: {
-                    Label("设置", systemImage: "gearshape")
-                }
-                .help("设置")
             }
             .labelStyle(.iconOnly)
             .padding(18)

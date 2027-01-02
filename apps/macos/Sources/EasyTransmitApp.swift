@@ -252,7 +252,7 @@ private struct ChatWindow: View {
     let local: LocalSetup
 
     var body: some View {
-        Conversation(model: model, link: link, local: local, openWindow: nil)
+        Conversation(model: model, link: link, local: local, openWindow: nil, showsTools: false)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
