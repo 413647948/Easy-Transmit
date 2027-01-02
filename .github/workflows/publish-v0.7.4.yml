@@ -55,7 +55,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           disable-animations: true
           script: |
-            set -euo pipefail
+            set -eu
             mkdir -p screenshots
             adb shell pm grant io.easytransmit.android android.permission.POST_NOTIFICATIONS || true
             adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
