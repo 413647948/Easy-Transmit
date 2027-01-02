@@ -367,7 +367,11 @@ private fun App(model: TransferModel) {
             drawerState = drawerState,
             gesturesEnabled = page == Page.Home,
             drawerContent = {
-                ModalDrawerSheet(Modifier.width(300.dp).fillMaxHeight()) {
+                ModalDrawerSheet(
+                    modifier = Modifier.width(300.dp).fillMaxHeight(),
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    drawerContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ) {
                     DevicePanel(
                         model,
                         docked = false,
@@ -757,7 +761,11 @@ private fun DevicePanel(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shadowElevation = if (docked) 0.dp else 8.dp
     ) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(
+            Modifier.fillMaxSize()
+                .then(if (docked) Modifier else Modifier.windowInsetsPadding(WindowInsets.systemBars))
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("设备", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 IconButton(onClick = close) { Glyph(R.drawable.ic_close, "收起设备") }
