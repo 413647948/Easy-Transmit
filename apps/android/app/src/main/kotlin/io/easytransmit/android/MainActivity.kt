@@ -18,6 +18,13 @@ import androidx.activity.result.contract.ActivityResultContracts.RequestPermissi
 import androidx.core.view.WindowCompat
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -217,6 +224,23 @@ private fun App(model: TransferModel) {
     var tipping by rememberSaveable { mutableStateOf(false) }
     var devicesOpen by rememberSaveable { mutableStateOf(false) }
     val wide = LocalConfiguration.current.screenWidthDp >= 700
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    LaunchedEffect(page) {
+        if (page != Page.Home) devicesOpen = false
+    }
+    LaunchedEffect(devicesOpen, wide, page) {
+        if (wide || page != Page.Home) {
+            if (drawerState.isOpen) drawerState.close()
+        } else if (devicesOpen) {
+            drawerState.open()
+        } else {
+            drawerState.close()
+        }
+    }
+    LaunchedEffect(drawerState.currentValue, wide) {
+        if (!wide) devicesOpen = drawerState.isOpen
+    }
+    BackHandler(enabled = devicesOpen) { devicesOpen = false }
 
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         // The scanned text is only ever parsed as an invitation.
@@ -267,9 +291,16 @@ private fun App(model: TransferModel) {
     }
 
     Box(Modifier.fillMaxSize()) {
+    val screen: @Composable () -> Unit = {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Row(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
-        if (page == Page.Home && wide && devicesOpen) {
+        AnimatedVisibility(
+            visible = page == Page.Home && wide && devicesOpen,
+            enter = expandHorizontally(tween(300, easing = FastOutSlowInEasing), expandFrom = Alignment.Start) +
+                fadeIn(tween(300, easing = FastOutSlowInEasing)),
+            exit = shrinkHorizontally(tween(250, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Start) +
+                fadeOut(tween(200, easing = FastOutSlowInEasing)),
+        ) {
             DevicePanel(model, docked = true, close = { devicesOpen = false }, pair = { permissions.camera() })
         }
         Column(
@@ -328,14 +359,25 @@ private fun App(model: TransferModel) {
         }
         }
     }
-    if (page == Page.Home && !wide && devicesOpen) {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.32f)).clickable { devicesOpen = false })
-        DevicePanel(
-            model,
-            docked = false,
-            close = { devicesOpen = false },
-            pair = { devicesOpen = false; permissions.camera() },
-            modifier = Modifier.align(Alignment.CenterStart).safeDrawingPadding()
+    }
+    if (wide) {
+        screen()
+    } else {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = page == Page.Home,
+            drawerContent = {
+                ModalDrawerSheet(Modifier.width(300.dp).fillMaxHeight()) {
+                    DevicePanel(
+                        model,
+                        docked = false,
+                        close = { devicesOpen = false },
+                        pair = { devicesOpen = false; permissions.camera() },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            },
+            content = screen
         )
     }
     if (model.dropping) {
