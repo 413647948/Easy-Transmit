@@ -1,0 +1,63 @@
+name: Native builds
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust workspace
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace
+      - name: Build Android ARM64 release APK
+        run: |
+          rustup target add aarch64-linux-android
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./scripts/build-android.sh release
+          apps/android/gradlew -p apps/android :app:testDebugUnitTest
+          apk=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          unzip -t "$apk" lib/arm64-v8a/libeasy_transmit_ffi.so
+          unzip -t "$apk" lib/arm64-v8a/libjnidispatch.so
+          # JNA resolves these by name at runtime, so R8 must keep them.
+          grep -q 'uniffi.easy_transmit_ffi.UniffiLib -> uniffi.easy_transmit_ffi.UniffiLib:' \
+            apps/android/app/build/outputs/mapping/release/mapping.txt
+          size=$(wc -c < "$apk")
+          echo "APK size: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -lt 20000000
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile SwiftUI, validate the local signature and package a DMG
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          ./scripts/package-macos.sh
+          size=$(wc -c < target/dist/*.dmg)
+          echo "DMG size: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -lt 20000000
+      - name: Upload the macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Easy-Transmit-macos-dmg
+          path: |
+            target/dist/*.dmg
+            target/dist/*.dmg.sha256
+          if-no-files-found: error

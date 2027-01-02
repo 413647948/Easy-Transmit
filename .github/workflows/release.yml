@@ -1,0 +1,133 @@
+name: Release
+
+# Started by hand. Produces signed packages and a draft GitHub release for review.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version name, for example 0.2.0
+        required: true
+      build:
+        description: Increasing build number
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  EASY_TRANSMIT_VERSION: ${{ inputs.version }}
+  EASY_TRANSMIT_BUILD: ${{ inputs.build }}
+  EASY_TRANSMIT_REQUIRE_SIGNING: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate version and run tests
+        run: |
+          [[ $EASY_TRANSMIT_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $EASY_TRANSMIT_BUILD =~ ^[1-9][0-9]*$ ]]
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          cargo test --locked --workspace
+
+  android:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: release
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          EASY_TRANSMIT_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          EASY_TRANSMIT_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          EASY_TRANSMIT_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          : "${KEYSTORE_BASE64:?缺少 ANDROID_KEYSTORE_BASE64}"
+          export EASY_TRANSMIT_KEYSTORE="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$EASY_TRANSMIT_KEYSTORE"' EXIT
+          (umask 077 && base64 -d <<<"$KEYSTORE_BASE64" > "$EASY_TRANSMIT_KEYSTORE")
+          unset KEYSTORE_BASE64
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup target add aarch64-linux-android
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          ./scripts/build-android.sh release
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: android
+          path: target/dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, sign and notarize DMG
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          EASY_TRANSMIT_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          : "${CERTIFICATE_BASE64:?缺少 MACOS_CERTIFICATE_BASE64}"
+          : "${NOTARY_KEY:?缺少 APPLE_NOTARY_KEY}"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          certificate="$RUNNER_TEMP/certificate.p12"
+          notary_key="$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$certificate" "$notary_key"; security delete-keychain "$keychain" || true' EXIT
+          umask 077
+          password=$(openssl rand -hex 24)
+          base64 -d <<<"$CERTIFICATE_BASE64" > "$certificate"
+          printf '%s\n' "$NOTARY_KEY" > "$notary_key"
+          umask 022
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          xcrun notarytool store-credentials easy-transmit --keychain "$keychain" \
+            --key "$notary_key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+          rm -f "$certificate" "$notary_key"
+          unset CERTIFICATE_BASE64 CERTIFICATE_PASSWORD NOTARY_KEY
+          export EASY_TRANSMIT_NOTARY_PROFILE=easy-transmit
+          export EASY_TRANSMIT_NOTARY_KEYCHAIN="$keychain"
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          ./scripts/package-macos.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos
+          path: target/dist/*
+          if-no-files-found: error
+
+  draft:
+    needs: [android, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c ./*.sha256)
+          gh release create "v$EASY_TRANSMIT_VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --draft --title "Easy-Transmit $EASY_TRANSMIT_VERSION" --generate-notes
